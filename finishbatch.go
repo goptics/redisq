@@ -144,12 +144,6 @@ for k, i in ipairs(live) do
 	if env ~= '' then pubs[#pubs + 1] = env; pubs[#pubs + 1] = outcome(env, st, err, res) end
 end
 flush()
--- in-flight state goes last: an error above leaves the batch in flight
--- (redelivered), not lost
-redis.call('HDEL', KEYS[1], unpack(la))
-redis.call('ZREM', KEYS[2], unpack(la))
-redis.call('HDEL', KEYS[3], unpack(la))
-redis.call('HDEL', KEYS[9], unpack(la))
 redis.call('ZREM', KEYS[10], unpack(ids))
 if nc > 0 then
 	redis.call('HINCRBY', KEYS[5], 'completed', nc)
@@ -159,6 +153,12 @@ if nf > 0 then
 	redis.call('HINCRBY', KEYS[5], 'failed', nf)
 	trim(KEYS[8], KEYS[6], kf, af, now)
 end
+-- in-flight state goes last (spec 6, several in one call): an error above
+-- leaves the batch in flight (redelivered), not lost. Lua does not roll back.
+redis.call('HDEL', KEYS[1], unpack(la))
+redis.call('ZREM', KEYS[2], unpack(la))
+redis.call('HDEL', KEYS[3], unpack(la))
+redis.call('HDEL', KEYS[9], unpack(la))
 for j = 1, #pubs, 2 do redis.call('PUBLISH', ARGV[5] .. pubs[j], pubs[j + 1]) end
 return out`)
 
@@ -217,14 +217,14 @@ if keep > 0 and age > 0 then
 else
 	redis.call('HDEL', KEYS[6], id)
 end
+redis.call('ZREM', KEYS[9], id)
+redis.call('HINCRBY', KEYS[5], done and 'completed' or 'failed', 1)
+trim(KEYS[7], KEYS[6], keep, age, now)
 -- in-flight state goes last, as settleBatch
 redis.call('HDEL', KEYS[1], ack)
 redis.call('ZREM', KEYS[2], ack)
 redis.call('HDEL', KEYS[3], ack)
 if #KEYS > 9 then redis.call('HDEL', KEYS[10], ack) end
-redis.call('ZREM', KEYS[9], id)
-redis.call('HINCRBY', KEYS[5], done and 'completed' or 'failed', 1)
-trim(KEYS[7], KEYS[6], keep, age, now)
 if env ~= '' then redis.call('PUBLISH', ARGV[8] .. env, outcome(env, st, err, res)) end
 return 1`)
 
