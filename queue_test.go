@@ -2356,6 +2356,46 @@ func TestWatchOutcomeCatchUp(t *testing.T) {
 	})
 }
 
+// SubscribeOutcome hears an outcome published before its catchUp: a job
+// with no completed record (the default) that ends before the push returns.
+func TestSubscribeOutcomeBeforeCatchUp(t *testing.T) {
+	eachOutcomeCase(t, func(t *testing.T, prod, cons *Queue, push func(string) bool) {
+		got := make(chan contract.JobOutcome, 4)
+		catchUp, _ := prod.SubscribeOutcome("s1", func(o contract.JobOutcome) { got <- o })
+		require.True(t, push(envelope("s1", `1`)))
+		require.True(t, cons.Acknowledge(popAck(t, cons)))
+		o := outcomeWithin(t, got, time.Second)
+		assert.Equal(t, contract.JobOutcome{ID: "s1", State: contract.JobCompleted}, o)
+		catchUp() // after the end: a no-op
+		watchGone(t, prod, "s1")
+	})
+}
+
+// Before its catchUp a subscribe takes no record: neither the sweep nor
+// another watch's read reports an earlier run the push has yet to clear.
+func TestSubscribeOutcomeEarlyIgnoresRecords(t *testing.T) {
+	eachOutcomeCase(t, func(t *testing.T, prod, cons *Queue, push func(string) bool) {
+		require.True(t, push(envelope("s2", `1`)))
+		require.True(t, cons.Reject(popAck(t, cons), "earlier run"))
+
+		got := make(chan contract.JobOutcome, 4)
+		catchUp, cancel := prod.SubscribeOutcome("s2", func(o contract.JobOutcome) { got <- o })
+		defer cancel()
+		other, _ := watch(prod, "s2") // reads the record at once
+		assert.Equal(t, contract.JobFailed, outcomeWithin(t, other, time.Second).State)
+		select {
+		case o := <-got:
+			t.Fatalf("early subscribe took a record: %+v", o)
+		case <-time.After(1500 * time.Millisecond): // past a sweep
+		}
+
+		catchUp() // no push cleared it: the record now counts
+		o := outcomeWithin(t, got, time.Second)
+		assert.Equal(t, contract.JobOutcome{ID: "s2", State: contract.JobFailed, Error: "earlier run"}, o)
+		watchGone(t, prod, "s2")
+	})
+}
+
 // A lost message is made up by the sweep's read of the record.
 func TestWatchOutcomeSweepCatchUp(t *testing.T) {
 	eachOutcomeCase(t, func(t *testing.T, prod, cons *Queue, push func(string) bool) {
