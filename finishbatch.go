@@ -246,9 +246,7 @@ func itemHint(b []byte) string {
 	raw, ok := topID(t)
 	if !ok { // a key with an escape: let the decoder unescape keys
 		var m map[string]json.RawMessage
-		if json.Unmarshal(b, &m) != nil {
-			return ""
-		}
+		_ = json.Unmarshal(b, &m) // ponytail: b is a valid object (json.Valid, '{'): cannot fail
 		raw = m["id"]
 	}
 	if len(raw) < 2 || raw[0] != '"' {

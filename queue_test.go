@@ -4335,3 +4335,33 @@ func TestPrepareForFutureAckDropsHint(t *testing.T) {
 	require.NoError(t, q.PrepareForFutureAck(ack, `{"id":"b"}`))
 	require.Empty(t, q.hints.take(ack))
 }
+
+// A group push Redis refuses fails every Enqueue in it and logs once.
+func TestEnqueueClientClosed(t *testing.T) {
+	var buf lockedBuffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+
+	qs := pauseClient(t)
+	q := qs.NewQueue(newID())
+	require.NoError(t, qs.client.Close())
+	assert.False(t, q.Enqueue("x"))
+	assert.Contains(t, buf.String(), "Error enqueueing 1 item(s)")
+}
+
+// A failed (un)subscribe of an outcome channel logs and leaves the watch
+// to the sweep.
+func TestWatchOutcomeSubscribeError(t *testing.T) {
+	var buf lockedBuffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+
+	q := pauseClient(t).NewQueue(newID())
+	require.NoError(t, q.presence.Close())
+	cancel := q.WatchOutcome("a", func(contract.JobOutcome) {})
+	assert.Contains(t, buf.String(), "Error subscribing to 1 job outcome(s)")
+	cancel()
+	assert.Eventually(t, func() bool {
+		return strings.Contains(buf.String(), "Error unsubscribing from 1 job outcome(s)")
+	}, time.Second, 5*time.Millisecond)
+}
