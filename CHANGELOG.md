@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Requires `github.com/goptics/varmq/contract` v0.9.0 and VarMQ ≥ v1.11.0 (#33, #34)
+Requires `github.com/goptics/varmq/contract` v0.9.0 and VarMQ ≥ v1.11.0 (#33, #34). Follows VarMQ's `spec/redis-storage.md` 1.10.0
 
 ### ⚠️ Breaking Changes
 
@@ -46,10 +46,11 @@ Requires `github.com/goptics/varmq/contract` v0.9.0 and VarMQ ≥ v1.11.0 (#33, 
 
 ### Added
 
+- `SubscribeOutcome` (VarMQ's `contract.OutcomeSubscriber`, contract v0.10.0): `WatchOutcome` in two steps, subscribe now, read the record on `catchUp`; until then only published outcomes count. VarMQ subscribes a given job ID before its push, so `Wait` no longer hangs when the job completes before the watch (no completed record to catch up from)
 - `New` takes options; `WithNamespace(ns)` scopes keys under `redisq:ns:` (#27)
 - Job records and stats, as varmq's `spec/redis-storage.md` 1.0.0: `Acknowledge` (now one script) and the new `Reject(ackID, reason)` count the job in `:stats`, keep its Job Record in `:jobs` and `:completed`/`:failed`, and trim by count and age, in one atomic step (#29)
 - Every enqueue counts as submitted, except an `EnqueueOnce` repeat (#29)
-- `SetCompletedRetention` and `SetFailedRetention`: by default the last 1,000 completed jobs for 24h and the last 10,000 failed jobs for 7 days; 0 keeps none. The sweep also trims once a minute (#29)
+- `SetCompletedRetention` and `SetFailedRetention`: by default no completed record (see Changed) and the last 10,000 failed jobs for 7 days; 0 keeps none. The sweep also trims once a minute (#29)
 - Both queue types implement `contract.QueueInspector` (`QueueID`, `QueueStats`, `Jobs`) from `github.com/goptics/varmq/contract` (#29, #33)
 - New keys `<key>:started`, `<key>:attempts`, `<key>:jobs`, `<key>:completed`, `<key>:failed`, `<key>:stats`; pops record start times and requeues count attempts (#29)
 - `Purge` deletes all of a queue's jobs and job data: waiting and processing items, deadlines, start times, attempts, records, counters, and a priority queue's sequence and priorities. Consumer state and `EnqueueOnce` ids stay (#29)

@@ -59,7 +59,8 @@ return 1`)
 // handed out, its mark kept, and runs unless its workflow is cancelled
 // (cancel a waiting task with the workflow's Cancel). A
 // running one is announced to OnCancel callbacks, and ends only if its
-// worker stops it. contract.ErrJobEnded when its record shows it ended. An
+// worker stops it. contract.ErrJobEnded when its record shows it ended; a
+// completed job keeps no record by default, so it gets nil and a mark. An
 // unknown id is marked too (24 h): a later push of it under that id is
 // dropped, unless EnqueueOnce pushes it (that clears the mark).
 func (q *Queue) CancelJob(id string) error {

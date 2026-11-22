@@ -201,7 +201,7 @@ completed jobs and to let a watch that starts after its job ended still get the 
 ```go
 queue.Reject(ackID, "payment declined")
 
-queue.SetCompletedRetention(1000, 24*time.Hour)  // off by default; 0 for either keeps none
+queue.SetCompletedRetention(1000, 24*time.Hour)  // off by default; 0 for either keeps none and trims the ones others keep
 queue.SetFailedRetention(10000, 7*24*time.Hour)  // default
 
 queue.QueueID()    // "redisq:fifo:{orders}", the same on every instance
@@ -212,7 +212,7 @@ queue.Jobs(ctx, contract.JobFailed, 0, 50) // newest first; pending in hand-out 
 Both queue types implement `contract.QueueInspector`
 (`github.com/goptics/varmq/contract`), which VarMQ's `Handler` serves as `GET /queues` and
 `GET /queues/{id}/jobs`. The layout is VarMQ's
-[`spec/redis-storage.md`](https://github.com/goptics/varmq/blob/main/spec/redis-storage.md) 1.7.0. `GET /queues/{id}/jobs/{jobId}` returns 501:
+[`spec/redis-storage.md`](https://github.com/goptics/varmq/blob/main/spec/redis-storage.md) 1.10.0. `GET /queues/{id}/jobs/{jobId}` returns 501:
 redisq does not implement `contract.JobReader` yet. `Handler` has no auth. Its GET routes return kept job payloads,
 and its PATCH routes pause, resume, stop and tune workers and cancel jobs and workflows. Put auth in front of all of it. Retention is set
 per queue object, so give every instance of a queue the same values. Records hold a copy of each payload, so
@@ -238,7 +238,9 @@ in the same script, kept record or not. So does a pop that drops a cancelled job
 subscribes that channel on the queue object's one pub/sub connection, reads the Job Record right after, and again
 each sweep (1 s), so a job that ended before the watch, or a message lost in a reconnect, is still reported while
 its record is kept. Completed records are off by default (see [Job records](#job-records-and-inspection)): without
-them a watch must be live when its job completes, so watch before the job can end or call `SetCompletedRetention`. `AcknowledgeResult` stores the result raw as the record's `result`, big integers intact.
+them a watch must be live when its job completes, so watch before the job can end or call `SetCompletedRetention`.
+VarMQ does this for a job added with an ID: it subscribes before the push (`SubscribeOutcome`), so its `Wait` returns.
+`varmq.OpenJob` on a job that already completed, or a message lost in a reconnect, still waits for good without records. `AcknowledgeResult` stores the result raw as the record's `result`, big integers intact.
 `Close` drops watchers without calling them (a delivery already under way may still call its fn).
 
 ### Queue pause
