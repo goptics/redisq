@@ -21,6 +21,8 @@ import (
 var (
 	_ contract.OutcomeWatcher        = (*Queue)(nil)
 	_ contract.OutcomeWatcher        = (*PriorityQueue)(nil)
+	_ outcomeSubscriber              = (*Queue)(nil)
+	_ outcomeSubscriber              = (*PriorityQueue)(nil)
 	_ contract.ResultAcknowledgeable = (*Queue)(nil)
 	_ contract.ResultAcknowledgeable = (*PriorityQueue)(nil)
 )
@@ -28,24 +30,50 @@ var (
 // maxCatchUp caps the watched ids one sweep reads.
 const maxCatchUp = 500
 
+// outcomeSubscriber is varmq's contract.OutcomeSubscriber (contract
+// v0.10.0); named here so this module still builds on contract v0.9.0.
+type outcomeSubscriber interface {
+	contract.OutcomeWatcher
+	SubscribeOutcome(id string, fn func(contract.JobOutcome)) (catchUp, cancel func())
+}
+
 type outcomeWatch struct {
 	fn   func(contract.JobOutcome)
 	done atomic.Bool // called or cancelled
+	// early: a SubscribeOutcome before its catchUp. It takes only live
+	// messages: a record read then may be the id's earlier run, which the
+	// caller's push has yet to clear.
+	early atomic.Bool
 }
 
-// outcomeWatchers are a Queue's watchers by job id. mu is held across
-// Subscribe and Unsubscribe, which only write to the connection, so an
-// id's subscription always matches whether it has watchers. Close cancels
-// q.ctx before it drops them, so a watch that finds q.ctx live under mu is
-// dropped by Close.
+// outcomeWatchers are a Queue's watchers by job id. Close cancels q.ctx
+// before it drops them, so a watch that finds q.ctx live under mu is
+// dropped by Close. subs brings the outcome channel subscriptions in line
+// with byID (see flushSubs).
 type outcomeWatchers struct {
 	mu   sync.Mutex
 	byID map[string]map[*outcomeWatch]struct{}
+	subs subFlush
+}
+
+// subFlush coalesces outcome channel (un)subscribes and catch-up reads of
+// overlapping watches: a group commit, as group. dirty: ids whose watch set
+// gained its first or lost its last watcher; catch: watched ids to read
+// once their subscribe is written; waiters: WatchOutcome calls that return
+// once a flush wrote their subscribe. subscribed is the flusher's own (one
+// flush at a time).
+type subFlush struct {
+	mu         sync.Mutex
+	dirty      map[string]struct{}
+	catch      []string
+	waiters    []chan struct{}
+	busy       bool
+	subscribed map[string]struct{}
 }
 
 // donePrefix is the outcome channel prefix, <base>:done:.
 func (q *Queue) donePrefix() string {
-	return q.queueKey + ":done:"
+	return q.k.done
 }
 
 // WatchOutcome calls fn once, from its own goroutine, when job id completes,
@@ -57,74 +85,214 @@ func (q *Queue) donePrefix() string {
 // watchers without calling fn, except a delivery already under way: its fn
 // may still run after Close returns.
 func (q *Queue) WatchOutcome(id string, fn func(contract.JobOutcome)) (cancel func()) {
+	_, cancel = q.watch(id, fn, false)
+	return cancel
+}
+
+// SubscribeOutcome is WatchOutcome in two steps (contract.OutcomeSubscriber):
+// it returns once id's channel is subscribed, and fn hears only published
+// outcomes until catchUp, which reads the Job Record as WatchOutcome does
+// (own goroutine). varmq subscribes before an EnqueueOnce and catches up
+// after it: an outcome published before the push returns is not lost while
+// completed records are off, and the read never sees the earlier run's
+// record, which the push drops.
+func (q *Queue) SubscribeOutcome(id string, fn func(contract.JobOutcome)) (catchUp, cancel func()) {
+	return q.watch(id, fn, true)
+}
+
+// watch adds fn as a watcher of id; early, see outcomeWatch.
+func (q *Queue) watch(id string, fn func(contract.JobOutcome), early bool) (catchUp, cancel func()) {
 	w := &outcomeWatch{fn: fn}
+	w.early.Store(early)
 	o := &q.outcomes
 	o.mu.Lock()
 	if id == "" || q.ctx.Err() != nil {
 		o.mu.Unlock()
-		return func() {}
+		return func() {}, func() {}
 	}
 	if o.byID == nil {
 		o.byID = map[string]map[*outcomeWatch]struct{}{}
 	}
 	set := o.byID[id]
-	if set == nil {
+	first := set == nil
+	if first {
 		set = map[*outcomeWatch]struct{}{}
 		o.byID[id] = set
-		if err := q.presence.Subscribe(q.ctx, q.donePrefix()+id); err != nil && q.ctx.Err() == nil {
-			log.Printf("Error subscribing to job %s outcome: %v", id, err) // the sweep catches up
-		}
 	}
 	set[w] = struct{}{}
 	o.mu.Unlock()
 
-	go q.catchUp([]string{id})
+	q.syncSub(id, true, !early)
 
 	return func() {
-		if w.done.CompareAndSwap(false, true) {
-			q.unwatch(id, w)
+			if w.early.CompareAndSwap(true, false) {
+				q.queueCatch(id)
+			}
+		}, func() {
+			if w.done.CompareAndSwap(false, true) {
+				q.unwatch(id, w)
+			}
 		}
-	}
 }
 
 // unwatch drops w, and the id's subscription with its last watcher.
 func (q *Queue) unwatch(id string, w *outcomeWatch) {
 	o := &q.outcomes
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	set := o.byID[id]
 	if set == nil {
+		o.mu.Unlock()
 		return
 	}
 	delete(set, w)
-	if len(set) == 0 {
+	last := len(set) == 0
+	if last {
 		delete(o.byID, id)
-		q.unsubscribeOutcome(id)
+	}
+	o.mu.Unlock()
+	if last {
+		q.syncSub(id, false, false)
 	}
 }
 
-// unsubscribeOutcome drops id's channel; o.mu is held.
-func (q *Queue) unsubscribeOutcome(id string) {
-	if err := q.presence.Unsubscribe(q.ctx, q.donePrefix()+id); err != nil && q.ctx.Err() == nil {
-		log.Printf("Error unsubscribing from job %s outcome: %v", id, err)
+// queueCatch queues id for the next flush's record read, without a wait.
+func (q *Queue) queueCatch(id string) {
+	s := &q.outcomes.subs
+	s.mu.Lock()
+	s.catch = append(s.catch, id)
+	lead := !s.busy
+	s.busy = true
+	s.mu.Unlock()
+	if lead {
+		go q.flushSubs()
 	}
 }
 
-// deliver ends every watch of id with out: each fn runs once, on its own
-// goroutine, so a slow fn holds up neither the pub/sub reader nor the sweep.
-// The set leaves byID before the goroutines start, so a Close in between
-// can't stop them: fn may run after Close returns.
-func (q *Queue) deliver(id string, out contract.JobOutcome) {
+// syncSub queues id for a flush (see flushSubs). wait: the call returns
+// once a flush wrote id's subscribe (WatchOutcome, SubscribeOutcome); catch:
+// that flush also reads id's record (WatchOutcome). Without wait the flush
+// runs on its own goroutine.
+func (q *Queue) syncSub(id string, wait, catch bool) {
+	s := &q.outcomes.subs
+	var done chan struct{}
+	s.mu.Lock()
+	if s.dirty == nil {
+		s.dirty = map[string]struct{}{}
+	}
+	// every call marks id: a second watcher must not return before the
+	// first watcher's SUBSCRIBE is written; flushSubs skips subscribed ids
+	s.dirty[id] = struct{}{}
+	if catch {
+		s.catch = append(s.catch, id)
+	}
+	if wait {
+		done = make(chan struct{})
+		s.waiters = append(s.waiters, done)
+	}
+	lead := !s.busy
+	s.busy = true
+	s.mu.Unlock()
+	switch {
+	case lead && wait:
+		q.flushSubs()
+	case lead:
+		go q.flushSubs()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+// flushSubs subscribes the dirty ids that have watchers and unsubscribes
+// those that lost them, one SUBSCRIBE and one UNSUBSCRIBE (writes only, no
+// reply awaited), ends the waits, then reads the records of the watched ids
+// queued for it (one HMGET, own goroutine), for jobs that ended before the
+// subscribe. Flushes run one at a time, in order, so a channel's last
+// write matches whether it has watchers. More queued: a new goroutine.
+func (q *Queue) flushSubs() {
+	o, s := &q.outcomes, &q.outcomes.subs
+	s.mu.Lock()
+	dirty, catch, waiters := s.dirty, s.catch, s.waiters
+	s.dirty, s.catch, s.waiters = nil, nil, nil
+	s.mu.Unlock()
+
+	var sub, unsub []string
+	o.mu.Lock()
+	if s.subscribed == nil {
+		s.subscribed = map[string]struct{}{}
+	}
+	for id := range dirty {
+		_, watched := o.byID[id]
+		_, on := s.subscribed[id]
+		switch {
+		case watched && !on:
+			s.subscribed[id] = struct{}{}
+			sub = append(sub, q.donePrefix()+id)
+		case !watched && on:
+			delete(s.subscribed, id)
+			unsub = append(unsub, q.donePrefix()+id)
+		}
+	}
+	o.mu.Unlock()
+	if len(sub) > 0 {
+		if err := q.presence.Subscribe(q.ctx, sub...); err != nil && q.ctx.Err() == nil {
+			log.Printf("Error subscribing to %d job outcome(s): %v", len(sub), err) // the sweep catches up
+		}
+	}
+	if len(unsub) > 0 {
+		if err := q.presence.Unsubscribe(q.ctx, unsub...); err != nil && q.ctx.Err() == nil {
+			log.Printf("Error unsubscribing from %d job outcome(s): %v", len(unsub), err)
+		}
+	}
+	for _, w := range waiters {
+		close(w)
+	}
+	if len(catch) > 0 {
+		go q.catchUp(catch)
+	}
+
+	s.mu.Lock()
+	more := len(s.dirty) > 0 || len(s.catch) > 0 || len(s.waiters) > 0
+	s.busy = more
+	s.mu.Unlock()
+	if more {
+		go q.flushSubs()
+	}
+}
+
+// deliver ends the watches of id with out: all of them for a published
+// outcome (ws nil), else those of ws still watching. Each fn runs once, on
+// its own goroutine, so a slow fn holds up neither the pub/sub reader nor
+// the sweep. The watches leave byID before the goroutines start, so a Close
+// in between can't stop them: fn may run after Close returns.
+func (q *Queue) deliver(id string, out contract.JobOutcome, ws []*outcomeWatch) {
 	o := &q.outcomes
 	o.mu.Lock()
 	set := o.byID[id]
-	if set != nil {
+	var ended []*outcomeWatch
+	if ws == nil {
+		for w := range set {
+			ended = append(ended, w)
+		}
+		clear(set)
+	} else {
+		for _, w := range ws {
+			if _, ok := set[w]; ok {
+				delete(set, w)
+				ended = append(ended, w)
+			}
+		}
+	}
+	last := set != nil && len(set) == 0
+	if last {
 		delete(o.byID, id)
-		q.unsubscribeOutcome(id)
 	}
 	o.mu.Unlock()
+	if last {
+		q.syncSub(id, false, false)
+	}
 
-	for w := range set {
+	for _, w := range ended {
 		go func() {
 			if w.done.CompareAndSwap(false, true) {
 				w.fn(out)
@@ -156,7 +324,7 @@ func (q *Queue) outcome(msg *redis.Message) bool {
 	var out contract.JobOutcome
 	if json.Unmarshal([]byte(msg.Payload), &out) == nil && final(out.State) {
 		out.ID = id
-		q.deliver(id, out)
+		q.deliver(id, out, nil)
 	}
 	return true
 }
@@ -180,8 +348,21 @@ func (q *Queue) sweepOutcomes() {
 	}
 }
 
-// catchUp delivers the ids whose Job Record says they ended.
+// catchUp delivers the ids whose Job Record says they ended, to the
+// watches that took records when the read started (not early ones).
 func (q *Queue) catchUp(ids []string) {
+	o := &q.outcomes
+	o.mu.Lock()
+	takers := make([][]*outcomeWatch, len(ids))
+	for i, id := range ids {
+		for w := range o.byID[id] {
+			if !w.early.Load() {
+				takers[i] = append(takers[i], w)
+			}
+		}
+	}
+	o.mu.Unlock()
+
 	recs, err := q.client.HMGet(q.ctx, q.getJobsKey(), ids...).Result()
 	if err != nil {
 		if q.ctx.Err() == nil {
@@ -194,8 +375,8 @@ func (q *Queue) catchUp(ids []string) {
 		if !ok {
 			continue
 		}
-		if out, ok := outcomeOf(ids[i], s); ok {
-			q.deliver(ids[i], out)
+		if out, ok := outcomeOf(ids[i], s); ok && len(takers[i]) > 0 {
+			q.deliver(ids[i], out, takers[i])
 		}
 	}
 }

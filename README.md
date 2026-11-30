@@ -38,7 +38,7 @@
 - **Fast handover**: a consumer that [closes](#when-a-consumer-closes) hands its unacknowledged jobs back at once; one that [dies](#when-a-consumer-dies), in about 3-4 s; one cut off from Redis, after a 30 s heartbeat.
 - **Batch dequeue** of up to 1000 items per round trip, each under its own ack ID.
 - **Deduplicated enqueue**: `EnqueueOnce` stores a job once per id within a dedup window.
-- **Job records and inspection** in Redis, shared by every instance: completed and failed jobs with payloads, kept by count and age.
+- **Job records and inspection** in Redis, shared by every instance: failed jobs with payloads by default, completed ones when you turn them on, kept by count and age.
 - **[Queue pause](#queue-pause)**: `Pause` stops every consumer of a queue, in every process, until `Resume`.
 - **[Job cancel](#job-cancel)**: `CancelJob` asks to cancel a waiting or running job, from any process.
 - **[Workflows](#workflows)**: VarMQ workflows (a DAG of jobs across queues) run on Redis, in any process.
@@ -194,10 +194,14 @@ never sees the old outcome.
 script, counts the job, keeps its Job Record (item verbatim, start and finish times, attempts, and `Reject`'s reason as its `errors` entry)
 and trims old records. Every enqueue counts as submitted, except an `EnqueueOnce` repeat.
 
+Completed records are **off by default**: the record write is the largest cost of a finish. A completed job is still
+counted, and its outcome is still published to live watchers. Turn them on with `SetCompletedRetention` to list
+completed jobs and to let a watch that starts after its job ended still get the outcome. Failed records are on.
+
 ```go
 queue.Reject(ackID, "payment declined")
 
-queue.SetCompletedRetention(1000, 24*time.Hour)  // default; 0 for either keeps none
+queue.SetCompletedRetention(1000, 24*time.Hour)  // off by default; 0 for either keeps none and trims the ones others keep
 queue.SetFailedRetention(10000, 7*24*time.Hour)  // default
 
 queue.QueueID()    // "redisq:fifo:{orders}", the same on every instance
@@ -208,7 +212,7 @@ queue.Jobs(ctx, contract.JobFailed, 0, 50) // newest first; pending in hand-out 
 Both queue types implement `contract.QueueInspector`
 (`github.com/goptics/varmq/contract`), which VarMQ's `Handler` serves as `GET /queues` and
 `GET /queues/{id}/jobs`. The layout is VarMQ's
-[`spec/redis-storage.md`](https://github.com/goptics/varmq/blob/main/spec/redis-storage.md) 1.7.0. `GET /queues/{id}/jobs/{jobId}` returns 501:
+[`spec/redis-storage.md`](https://github.com/goptics/varmq/blob/main/spec/redis-storage.md) 1.10.0. `GET /queues/{id}/jobs/{jobId}` returns 501:
 redisq does not implement `contract.JobReader` yet. `Handler` has no auth. Its GET routes return kept job payloads,
 and its PATCH routes pause, resume, stop and tune workers and cancel jobs and workflows. Put auth in front of all of it. Retention is set
 per queue object, so give every instance of a queue the same values. Records hold a copy of each payload, so
@@ -233,7 +237,10 @@ q.AcknowledgeResult(ackID, []byte(`{"total":42}`)) // Acknowledge + result JSON;
 in the same script, kept record or not. So does a pop that drops a cancelled job (see [Job cancel](#job-cancel)). A watch
 subscribes that channel on the queue object's one pub/sub connection, reads the Job Record right after, and again
 each sweep (1 s), so a job that ended before the watch, or a message lost in a reconnect, is still reported while
-its record is kept. `AcknowledgeResult` stores the result raw as the record's `result`, big integers intact.
+its record is kept. Completed records are off by default (see [Job records](#job-records-and-inspection)): without
+them a watch must be live when its job completes, so watch before the job can end or call `SetCompletedRetention`.
+VarMQ does this for a job added with an ID: it subscribes before the push (`SubscribeOutcome`), so its `Wait` returns.
+`varmq.OpenJob` on a job that already completed, or a message lost in a reconnect, still waits for good without records. `AcknowledgeResult` stores the result raw as the record's `result`, big integers intact.
 `Close` drops watchers without calling them (a delivery already under way may still call its fn).
 
 ### Queue pause
@@ -259,7 +266,7 @@ A pause stops every consumer, in every process, until `Resume`. So authorize unt
 ### Job cancel
 
 ```go
-err := queue.CancelJob("job-0b7e9c2a") // from any process; contract.ErrJobEnded if its record shows it ended
+err := queue.CancelJob("job-0b7e9c2a") // from any process; contract.ErrJobEnded if its record shows it ended (a completed job keeps none by default: nil)
 
 stop := queue.OnCancel(func(jobID string) { /* stop the running job */ })
 defer stop()

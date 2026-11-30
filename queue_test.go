@@ -2356,6 +2356,46 @@ func TestWatchOutcomeCatchUp(t *testing.T) {
 	})
 }
 
+// SubscribeOutcome hears an outcome published before its catchUp: a job
+// with no completed record (the default) that ends before the push returns.
+func TestSubscribeOutcomeBeforeCatchUp(t *testing.T) {
+	eachOutcomeCase(t, func(t *testing.T, prod, cons *Queue, push func(string) bool) {
+		got := make(chan contract.JobOutcome, 4)
+		catchUp, _ := prod.SubscribeOutcome("s1", func(o contract.JobOutcome) { got <- o })
+		require.True(t, push(envelope("s1", `1`)))
+		require.True(t, cons.Acknowledge(popAck(t, cons)))
+		o := outcomeWithin(t, got, time.Second)
+		assert.Equal(t, contract.JobOutcome{ID: "s1", State: contract.JobCompleted}, o)
+		catchUp() // after the end: a no-op
+		watchGone(t, prod, "s1")
+	})
+}
+
+// Before its catchUp a subscribe takes no record: neither the sweep nor
+// another watch's read reports an earlier run the push has yet to clear.
+func TestSubscribeOutcomeEarlyIgnoresRecords(t *testing.T) {
+	eachOutcomeCase(t, func(t *testing.T, prod, cons *Queue, push func(string) bool) {
+		require.True(t, push(envelope("s2", `1`)))
+		require.True(t, cons.Reject(popAck(t, cons), "earlier run"))
+
+		got := make(chan contract.JobOutcome, 4)
+		catchUp, cancel := prod.SubscribeOutcome("s2", func(o contract.JobOutcome) { got <- o })
+		defer cancel()
+		other, _ := watch(prod, "s2") // reads the record at once
+		assert.Equal(t, contract.JobFailed, outcomeWithin(t, other, time.Second).State)
+		select {
+		case o := <-got:
+			t.Fatalf("early subscribe took a record: %+v", o)
+		case <-time.After(1500 * time.Millisecond): // past a sweep
+		}
+
+		catchUp() // no push cleared it: the record now counts
+		o := outcomeWithin(t, got, time.Second)
+		assert.Equal(t, contract.JobOutcome{ID: "s2", State: contract.JobFailed, Error: "earlier run"}, o)
+		watchGone(t, prod, "s2")
+	})
+}
+
 // A lost message is made up by the sweep's read of the record.
 func TestWatchOutcomeSweepCatchUp(t *testing.T) {
 	eachOutcomeCase(t, func(t *testing.T, prod, cons *Queue, push func(string) bool) {
@@ -4280,4 +4320,88 @@ func TestWorkflowCountsRedisError(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), got[contract.WorkflowRunning])
 	assert.Equal(t, c.ZCard(ctx, index).Val(), c.ZCard(ctx, states).Val(), "healed")
+}
+
+// A second watcher must not return before the first watcher's SUBSCRIBE is
+// written: with no record kept, a finish in that gap would be lost to both.
+func TestWatchSecondWatcherWaitsForSubscribe(t *testing.T) {
+	key := fmt.Sprintf("watch2:%d", time.Now().UnixNano())
+	qs := New(getTestRedisURL())
+	defer qs.Close()
+	p := qs.NewQueue(key)
+	qs2 := New(getTestRedisURL())
+	defer qs2.Close()
+	w := qs2.NewQueue(key)
+	p.SetCompletedRetention(0, 0)
+	require.True(t, p.Enqueue(`{"id":"w1"}`))
+	_, ok, ack := p.DequeueWithAckId()
+	require.True(t, ok)
+
+	// W1: what WatchOutcome does before syncSub
+	o := &w.outcomes
+	o.mu.Lock()
+	if o.byID == nil {
+		o.byID = map[string]map[*outcomeWatch]struct{}{}
+	}
+	got1 := make(chan contract.JobOutcome, 1)
+	w1 := &outcomeWatch{fn: func(x contract.JobOutcome) { got1 <- x }}
+	o.byID["w1"] = map[*outcomeWatch]struct{}{w1: {}}
+	o.mu.Unlock()
+	// W2
+	got2 := make(chan contract.JobOutcome, 1)
+	w.WatchOutcome("w1", func(x contract.JobOutcome) { got2 <- x })
+	// W2 returned: finish now
+	require.True(t, p.Acknowledge(ack))
+	time.Sleep(200 * time.Millisecond)
+	// W1 goes on
+	w.syncSub("w1", true, true)
+	select {
+	case x := <-got2:
+		t.Logf("delivered %+v", x)
+	case <-time.After(3 * time.Second):
+		t.Errorf("outcome lost: second watcher returned before subscribe was written")
+	}
+}
+
+// PrepareForFutureAck may reuse a popped ack ID with another item: the pop's
+// hint (its envelope id) must not reach that ack's record.
+func TestPrepareForFutureAckDropsHint(t *testing.T) {
+	qs := New(getTestRedisURL())
+	defer qs.Close()
+	q := qs.NewQueue(fmt.Sprintf("hintreuse:%d", time.Now().UnixNano()))
+	require.True(t, q.Enqueue(`{"id":"a"}`))
+	_, ok, ack := q.DequeueWithAckId()
+	require.True(t, ok)
+	require.NoError(t, q.PrepareForFutureAck(ack, `{"id":"b"}`))
+	require.Empty(t, q.hints.take(ack))
+}
+
+// A group push Redis refuses fails every Enqueue in it and logs once.
+func TestEnqueueClientClosed(t *testing.T) {
+	var buf lockedBuffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+
+	qs := pauseClient(t)
+	q := qs.NewQueue(newID())
+	require.NoError(t, qs.client.Close())
+	assert.False(t, q.Enqueue("x"))
+	assert.Contains(t, buf.String(), "Error enqueueing 1 item(s)")
+}
+
+// A failed (un)subscribe of an outcome channel logs and leaves the watch
+// to the sweep.
+func TestWatchOutcomeSubscribeError(t *testing.T) {
+	var buf lockedBuffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+
+	q := pauseClient(t).NewQueue(newID())
+	require.NoError(t, q.presence.Close())
+	cancel := q.WatchOutcome("a", func(contract.JobOutcome) {})
+	assert.Contains(t, buf.String(), "Error subscribing to 1 job outcome(s)")
+	cancel()
+	assert.Eventually(t, func() bool {
+		return strings.Contains(buf.String(), "Error unsubscribing from 1 job outcome(s)")
+	}, time.Second, 5*time.Millisecond)
 }
