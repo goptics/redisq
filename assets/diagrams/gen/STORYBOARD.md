@@ -1,9 +1,9 @@
-# redisq README diagrams: storyboard
+# redisq design diagrams: storyboard
 
-Four animated SVGs for the README, built from `gen_<slug>.py` + `<slug>.tpl.svg` with `kfu.py`
+Four animated SVGs for docs/design.md, built from `gen_<slug>.py` + `<slug>.tpl.svg` with `kfu.py`
 (`make diagrams`). Facts cite redisq `main` at `5903240` (#34) and, for consumer behaviour, varmq v1.9.0
 (`$GOMODCACHE/github.com/goptics/varmq@v1.9.0`, written `varmq/…`), except the `Reject` fact, which cites varmq
-`main` (`65f2a1f`, to ship as v1.11.0). redisq's README requires VarMQ ≥ v1.11.0; see "Changes" for what that moves.
+`main` (`65f2a1f`, to ship as v1.11.0). redisq requires VarMQ newer than v1.10.0; see "Changes" for what that moves.
 Every timeline below is simulated in its generator, and the invariants are `assert`s there.
 
 ## Shared vocabulary
@@ -173,7 +173,7 @@ Seam check: cross-fade proves only the reset
 Builds on: 3, adds death without Close
 README note: every `Queue` and `PriorityQueue` is detected this way, and its requeue wakes idle consumers.
 
-Not animated, in the README text: the stall guard (no sweep moved the clock for over 2 s: Redis paused, failed
+Not animated, in the docs/design.md text: the stall guard (no sweep moved the clock for over 2 s: Redis paused, failed
 over or restarted, or every process stalled → the next sweep moves every heartbeat and every running presence mark
 on by the whole gap, `queue.go:1321-1324`, `queue.go:1393`), at-least-once caveats, timeouts, no redelivery limit,
 cost per pop.
