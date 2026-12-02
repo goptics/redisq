@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-02
+
 Requires `github.com/goptics/varmq/contract` v0.9.0 and VarMQ ≥ v1.11.0 (#33, #34). Follows VarMQ's `spec/redis-storage.md` 1.10.0
 
 ### Added
@@ -233,7 +235,7 @@ Requires `github.com/goptics/varmq/contract` v0.9.0 and VarMQ ≥ v1.11.0 (#33, 
 - Graceful handling of Redis connection errors
 - Proper cleanup of resources on shutdown
 
-[Unreleased]: https://github.com/goptics/redisq/compare/v1.5.1...HEAD
+[Unreleased]: https://github.com/goptics/redisq/compare/v1.6.0...HEAD
 [1.0.0]: https://github.com/goptics/redisq/compare/v0.1.0...v1.0.0
 [0.1.0]: https://github.com/goptics/redisq/releases/tag/v0.1.0
 [1.1.0]: https://github.com/goptics/redisq/compare/v1.0.0...v1.1.0
@@ -243,3 +245,4 @@ Requires `github.com/goptics/varmq/contract` v0.9.0 and VarMQ ≥ v1.11.0 (#33, 
 [1.4.0]: https://github.com/goptics/redisq/compare/v1.3.1...v1.4.0
 [1.5.0]: https://github.com/goptics/redisq/compare/v1.4.0...v1.5.0
 [1.5.1]: https://github.com/goptics/redisq/compare/v1.5.0...v1.5.1
+[1.6.0]: https://github.com/goptics/redisq/compare/v1.5.1...v1.6.0
