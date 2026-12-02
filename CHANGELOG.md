@@ -19,6 +19,7 @@ Requires `github.com/goptics/varmq/contract` v0.9.0 and VarMQ ≥ v1.11.0 (#33, 
 
 ### Changed
 
+- README is a landing page (209 lines, was 515); how it works, diagrams and workflow internals move to `docs/design.md`, upgrade notes to `UPGRADING.md`, reference to a package doc (`doc.go`) and `Example` funcs
 - Queue keys must be non-empty and free of `{` and `}`; a constructor panics otherwise (#27)
 - Every `Enqueue`, `EnqueueOnce` and requeue wakes idle consumers (`<key>:idle`, `<key>:wake:<id>`) (#33)
 - `Subscribe` makes an object a consumer; its empty pop or `Len` joins the idle set; `Close` leaves it (#33)
