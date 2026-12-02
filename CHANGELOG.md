@@ -9,111 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Requires `github.com/goptics/varmq/contract` v0.9.0 and VarMQ ≥ v1.11.0 (#33, #34). Follows VarMQ's `spec/redis-storage.md` 1.10.0
 
-### ⚠️ Breaking Changes
+### Added
 
-- Every key and channel is now `redisq:[ns:]fifo:{key}` or `redisq:[ns:]prio:{key}` plus its suffix (#27)
-- A FIFO and a priority queue of one name no longer collide, and a queue's keys share a Redis Cluster slot (#27)
-- Keys written by 1.5.x and earlier are not read: drain those queues before upgrading (#27)
-- One queue kind per order: `Queue` and `PriorityQueue` now do all that `DistributedQueue` / `DistributedPriorityQueue` did (#33)
-- Removed `NewDistributedQueue`, `NewDistributedPriorityQueue`, the `DistributedQueue` and `DistributedPriorityQueue` aliases and `SetAckTimeout`: use `NewQueue`, `NewPriorityQueue`, `Queue`, `PriorityQueue` and `SetVisibilityTimeout`. `dq.Queue` and `dpq.PriorityQueue` no longer exist: call the method on the handle (#40)
+- `New` takes options; `WithNamespace(ns)` scopes keys under `redisq:ns:` (#27)
+- Job Records and stats, as varmq's `spec/redis-storage.md`: `Acknowledge` and the new `Reject(ackID, reason)` count the job in `:stats` and keep its record, trimmed by count and age, in one script (#29)
+- `SetCompletedRetention` and `SetFailedRetention`: by default no completed record and the last 10,000 failed jobs for 7 days (#29, #42)
+- `Purge` deletes a queue's jobs and job data; consumer state and `EnqueueOnce` ids stay (#29)
+- Both queue kinds implement `contract.QueueInspector` (`QueueID`, `QueueStats`, `Jobs`), so VarMQ's REST API and vartop list them (#29, #33)
+- `WithInstanceReports(interval)`: reports this process's VarMQ workers to `redisq:[ns:]{instances}` every 1-60s; the value `New` returns implements `contract.InstanceRegistry` (#30)
+- Queue pause: `Pause`, `Resume`, `Paused`, `OnPauseChange`, `PauseRefusals`. The `<key>:paused` flag stops every pop in every process; adds, acks and requeues go on; `QueueStats` reports it (#32)
+- Job outcome: finishes publish `contract.JobOutcome` on `<key>:done:<job id>` for jobs with an id. `WatchOutcome`, `AcknowledgeResult` (result JSON in outcome and record) and `SubscribeOutcome` (VarMQ subscribes before the push; matches contract v0.10.0 `OutcomeSubscriber` by method set). A watch that starts after its job completed needs a completed record: `SetCompletedRetention(1000, 24*time.Hour)` (#33, #42)
+- Job cancel: `CancelJob(id)`, `OnCancel`, `AcknowledgeCancelled`. Every pop drops a waiting job with a live mark (outcome `cancelled`). Unknown ids get marked too: authorize and rate-limit untrusted callers (#33)
+- Workflows: `NewWorkflowStore(qs, opts...)` (`contract.WorkflowStore`, `WorkflowInspector`, `WorkflowKeyLister`, `WorkflowCounter`), registered by scope, so VarMQ workers in any process run one DAG across redisq queues. Submit, finish, cancel and purge are one script each; task times in records. `WithWorkflowResultLimit` (64 KiB, `ErrResultTooLarge`), `WithWorkflowRetention` (7 days). Needs one Redis (no Cluster). Anyone who can push to a task's queue can push a copy of the task: treat push access as trusted. `examples/workflow` (#34, #40, #41)
+- `ScopeID()` on every queue (#40)
+- New keys `<key>:started`, `:attempts`, `:jobs`, `:completed`, `:failed`, `:stats`, `:paused`, `:cancelled`, `redisq:[ns:]{instances}`, `:beats`, `redisq:[ns:]wf:<id>`, `wf:index`, `wf:index:states`; channels `<key>:control`, `<key>:done:<job id>` (#29, #30, #32, #33, #34, #41)
 
 ### Changed
 
-- README is a landing page (209 lines, was 515); how it works, diagrams and workflow internals move to `docs/design.md`, upgrade notes to `UPGRADING.md`, reference to a package doc (`doc.go`) and `Example` funcs
-- Queue keys must be non-empty and free of `{` and `}`; a constructor panics otherwise (#27)
-- Every `Enqueue`, `EnqueueOnce` and requeue wakes idle consumers (`<key>:idle`, `<key>:wake:<id>`) (#33)
-- `Subscribe` makes an object a consumer; its empty pop or `Len` joins the idle set; `Close` leaves it (#33)
-- One pub/sub connection per object, as before, for the wake, control and outcome channels. Key layout unchanged (#33)
-- Mixed versions work: older plain consumers never join `:idle` and keep polling (#33)
-- **Behavior change:** `Enqueue` / `EnqueueOnce` refuse (`false`) JSON that Go reads but Redis Lua cjson can't: nesting over 1000, a lone UTF-16 surrogate escape (`\ud800`) (#33)
-- Refused because the pop's cancel gate would miss their id (no cancel, no outcome); 1.5.x stored them and returned `true`. Applies to every item, id or not (#33)
-- `Dequeue` (no ack) is now a script on both FIFO and priority queues, to check the pause (#32)
-- **Behavior change:** completed Job Records are off by default (was 1000 for 24h). Completed jobs are still counted in `:stats` and their outcome published. `SetCompletedRetention(1000, 24*time.Hour)` restores the old default; a watch that starts after its job completed needs it, and so does `CancelJob` to answer `ErrJobEnded` for a completed job (without the record it returns nil and leaves a 24h mark). An object on the default drops no records: those another process keeps stay (a set 0 still drops them). Failed records unchanged (10000 for 7 days)
-
-### Performance
-
-- Group commit: overlapping `Acknowledge` / `AcknowledgeResult` / `Reject` / `AcknowledgeCancelled` of one object run as one `settleBatch` script, FIFO `Enqueue` / `EnqueueOnce` as one push script. No timer: lone call runs at once. Max 256 per call, 4 MiB
-- Same outcome as one script per call; one clock reading per batch. One call in flight per object: a call stuck in go-redis re-sends holds the others; a failed call fails its whole batch
-- Settle decodes an item at most once; a popped item Go reads as plain JSON is not decoded in Lua at all (pop-time hint by ack ID)
-- Owner IDs 52 chars: ack IDs over 64 bytes keep `:timeouts` / `:started` off Redis listpack encoding (listpack float-score ZADD ~9 us at 100 members)
-- Outcome watches: (un)subscribes and catch-up reads of overlapping watches go in one `SUBSCRIBE` / `UNSUBSCRIBE` / `HMGET`
-- Redis CPU per job, Durable NoopW100C1 100u-1Kt: plain ~39 -> ~10 us, tracked ~54 -> ~16 us
-- Lone finish (no batch): lean `settleOne` script, no tables; `HDEL :prio` only on priority queues
-- No completed record by default: no record build, `HSET`, `ZADD`. Durable NoopW100C1 100u-1Kt: plain ~103k -> ~124k jobs/s, with job ids ~66k -> ~80k; 1u-100Kt plain ~18.3k -> ~19.4k
-- Pop scripts build the cancel-drop closures only when `:cancelled` exists (~2.5 us Lua per pop); one `EXISTS` covers `:paused` and `:cancelled`; one `TIME` per script call
-- Trim pops count victims with `ZPOPMIN` and skips the age read when the newest popped is past the cut (steady state 3 calls, was 5). Needs Redis 5.0+
-- Key names built once per object; pop-time hint scans the top-level `id` without a map decode; `luaDecodable` fast path (no `\\`, few brackets)
-- n=1 settle 17.8 -> 11.5 us of Redis time (sequential micro). Durable NoopW100C1 jobs/s: 1u ~16.9k -> ~18.3k, 100u ~82k -> ~101k
-
-### Added
-
-- `SubscribeOutcome` (VarMQ's `contract.OutcomeSubscriber`, contract v0.10.0): `WatchOutcome` in two steps, subscribe now, read the record on `catchUp`; until then only published outcomes count. VarMQ subscribes a given job ID before its push, so `Wait` no longer hangs when the job completes before the watch (no completed record to catch up from)
-- `New` takes options; `WithNamespace(ns)` scopes keys under `redisq:ns:` (#27)
-- Job records and stats, as varmq's `spec/redis-storage.md` 1.0.0: `Acknowledge` (now one script) and the new `Reject(ackID, reason)` count the job in `:stats`, keep its Job Record in `:jobs` and `:completed`/`:failed`, and trim by count and age, in one atomic step (#29)
-- Every enqueue counts as submitted, except an `EnqueueOnce` repeat (#29)
-- `SetCompletedRetention` and `SetFailedRetention`: by default no completed record (see Changed) and the last 10,000 failed jobs for 7 days; 0 keeps none. The sweep also trims once a minute (#29)
-- Both queue types implement `contract.QueueInspector` (`QueueID`, `QueueStats`, `Jobs`) from `github.com/goptics/varmq/contract` (#29, #33)
-- New keys `<key>:started`, `<key>:attempts`, `<key>:jobs`, `<key>:completed`, `<key>:failed`, `<key>:stats`; pops record start times and requeues count attempts (#29)
-- `Purge` deletes all of a queue's jobs and job data: waiting and processing items, deadlines, start times, attempts, records, counters, and a priority queue's sequence and priorities. Consumer state and `EnqueueOnce` ids stay (#29)
-- A purged workflow task or undo ends `cancelled` in the same script, so its workflow goes on (spec 6.6) (#34)
-- Workflows, as varmq's `spec/redis-storage.md` 1.5.0 (6.9 to 6.12, 7.3): `NewWorkflowStore(qs, opts...)` makes the store of a `Queues` client's Redis, database and namespace (`contract.WorkflowStore`, `WorkflowInspector`, `WorkflowKeyLister`), so VarMQ workers in any process run one DAG across redisq queues (#34, #40)
-- `NewWorkflowStore` registers the store in `contract` by scope; `Close` unregisters it. A second store for a scope returns `contract.ErrScopeRegistered`; closing the `Queues` unregisters its store too (#40)
-- Every queue has `ScopeID()` (the Redis address, database and namespace); it needs no store (#40)
-- `(*WorkflowStore).FinishTask(queueID, ackID, end)` finds the queue from its key, so any client of the scope can finish it. It uses the `SetCompletedRetention` and `SetFailedRetention` of the queue object in the process, else the defaults (#40)
-- Exported `ErrResultTooLarge`, the error of a task result over the limit (#40)
-- Keys `redisq:[ns:]wf:<id>` (hash: `meta`, `t:`/`s:`/`n:`/`i:`/`r:`/`e:`/`u:` per task) and `redisq:[ns:]wf:index` (#34)
-- Submit, FinishTask, Cancel and Purge are one script each. FinishTask settles the item as `Acknowledge`/`Reject` (record, stats, outcome) and pushes what the end releases in the same step (#34)
-- A re-sent finish changes nothing and names every push-target queue. Results over the limit fail the task; undo envelopes are pushed byte for byte (#34)
-- Workflow keys have no hashtag, so workflows need one Redis (no Cluster), as the spec says (#34)
-- `WithWorkflowResultLimit(n)` (default 64 KiB) and `WithWorkflowRetention(d)` (default 7 days) are `WorkflowOption`s of `NewWorkflowStore`; the sweep trims `wf:index` once a minute (#34)
-- `(*WorkflowStore).WorkflowCounts` (`contract.WorkflowCounter`; varmq's `spec/redis-storage.md` 1.9.0, 7.3): workflows per state, all seven states, from new ZSET `redisq:[ns:]wf:index:states` (ID → state number). Submit, FinishTask, Cancel and Purge write it with the state; the trim drops it with the index entry
-- A states ZSET whose size differs from `wf:index` (missing: data of an older version) is rebuilt from the hashes on the next `WorkflowCounts`, in chunks. At most one rebuild per 30 s per process; a call in between answers what it read (may be stale). An expired workflow counts until the trim
-- While an instance on an older redisq still writes workflows, counts can be off (stale state of a workflow it ended, entries it trimmed). After the last one stops, run `DEL redisq:[ns:]wf:index:states` once: the next `WorkflowCounts` rebuilds it
-- **Upgrade, ACL users:** new key `redisq:[ns:]wf:index:states` (a `~redisq:*` or `~redisq:[ns:]wf:*` pattern covers it). `WorkflowCounts` needs `+multi +exec +zcard +zcount +zscan +zrem +evalsha +eval`, plus what its script calls: `+zscore +hget +zadd`
-- **Upgrade, ACL users:** `Runnable` is now a script that writes (`HSET` of `sa:<task>`, or `u:<task>` for an undo): it needs `+evalsha +eval +hget +hmget +hset +time`. A read-only user can no longer answer the pre-run check
-- Task times in workflow records (`enqueued_at`, `started_at`, `finished_at`, for the undo too), on the Redis clock: new hash fields `ea:`/`sa:`/`fa:` per task and three members in `u:`; no field for a time not reached
-- `Runnable` is one script: a yes stamps the start, a no writes nothing. No hash for an unknown ID, TTL untouched
-- Every consumer of a queue that carries workflow tasks must run this version (spec 9) (#34)
-- Submit refuses items Redis's cjson can't decode (nesting over 1000, lone surrogate escapes), queue objects with `SetExpiration` (workflow pushes don't renew it) and queue keys that aren't UTF-8 (#34)
-- A Purge re-sent after a lost reply changes nothing. FinishTask applies a workflow step only when the settled item's own tag names the end's task; an unreadable workflow hash settles items alone (#34)
-- Anyone who can push to a task's queue can push a copy of the task: treat push access as trusted (the pre-run check has no queue to compare; an additive contract interface can add one) (#34)
-- `examples/workflow`: one workflow over four queues, served by two worker processes (#34)
-- `WithInstanceReports(interval)`: `New` reports this process (from varmq: worker names, status, concurrency, bound Queue IDs) to `redisq:[ns:]{instances}` / `:beats` every 1-60s, as varmq's `spec/redis-storage.md` 1.1.0 section 8; `Close` removes the record (#30)
-- The value `New` returns also implements `contract.InstanceRegistry` (`ReportInstance`, `RemoveInstance`, `Instances`; type-assert, `Queues` itself is unchanged) (#30)
-- `Instances` writes nothing (an ACL user needs `+time +zrange +hgetall +multi +exec`) (#30)
-- Queue pause, as varmq's `spec/redis-storage.md` 1.3.0: every queue type implements varmq's `QueuePauser` and `PauseNotifier` (`Pause`, `Resume`, `Paused`, `OnPauseChange`, `PauseRefusals`) (#32)
-- `PauseRefusals` lets varmq tell a refused pop from a failure (#32)
-- `Pause` sets `<key>:paused` (pause time in ms, no expiry). While it exists, every pop (plain or acknowledged, one item or a batch) hands out nothing, in every process, after the re-send guard (#32)
-- Adds, acks, rejects and requeues go on while paused. `Resume` deletes the flag and wakes idle consumers (#32)
-- Each queue object caches the flag for `Paused` from its own calls, pop replies, the `<key>:control` channel (on the subscription it already holds) and the 1s sweep: a lost message costs at most a second, and a new object starts with the flag (#32)
-- `QueueStats` reports `paused` and `paused_at`. `Purge` and `SetExpiration` keep the flag (#32)
-- A queue is paused only once every consumer runs this version and a VarMQ with queue pause: older consumers ignore the key, and an older VarMQ on this version keeps asking a paused queue for work (#32)
-- Job outcome signal, as varmq's `spec/redis-storage.md` 1.6.0: `Acknowledge`, `AcknowledgeResult` and `Reject` publish a `contract.JobOutcome` JSON (`id`, `state`, failed: `error`, result: `result`) on `<key>:done:<job id>` (#33)
-- The outcome goes out in the same script, after the record step, record kept or not; only for jobs with an envelope id (#33)
-- `WatchOutcome(id, fn)` on both kinds (`contract.OutcomeWatcher`): fn once, own goroutine, when the job ends in any process (#33)
-- The first watcher of an id subscribes its channel on the object's pub/sub connection; the watch ends by itself after fn, and the last one unsubscribes (#33)
-- Catch-up from the Job Record right after subscribing and every sweep (up to 500 ids per second): a job that ended before the watch, or a lost message, still reports while its record is kept (#33)
-- `cancel` stops a watch early (no-op after fn). `Close` drops watchers uncalled; a delivery already under way may still call fn (#33)
-- `EnqueueOnce` that pushes (not a dedupe hit) drops the id's old Job Record (`:jobs`, `:completed`, `:failed`) in the same script: a reused id never reports the previous run's outcome or result to a new watch (#33)
+- README is a landing page; reference moved to the package doc and `Example` funcs, `docs/design.md` and `UPGRADING.md` (#43)
+- **Breaking:** every key and channel is `redisq:[ns:]fifo:{key}` or `redisq:[ns:]prio:{key}` plus its suffix. A FIFO and a priority queue of one name no longer collide, and a queue's keys share a Redis Cluster slot. Keys written by 1.5.x are not read: drain those queues before upgrading (#27)
+- **Breaking:** queue keys must be non-empty and free of `{` and `}`; a constructor panics otherwise (#27)
+- **Breaking:** `Queue` and `PriorityQueue` do all that `DistributedQueue` / `DistributedPriorityQueue` did: `Subscribe` makes an object a consumer, and every enqueue and requeue wakes idle consumers. Older plain consumers keep polling (#33)
+- **Breaking:** `Enqueue` / `EnqueueOnce` refuse (`false`) JSON that Redis Lua cjson can't decode: nesting over 1000, a lone UTF-16 surrogate escape (`\ud800`). 1.5.x stored it (#33)
 - `SetDedupWindow(<=0)` turns off only the dedupe: `EnqueueOnce` with an id still drops its old record and cancel mark (was a plain `Enqueue`) (#33)
-- `AcknowledgeResult(ackID, result)` on both kinds (`contract.ResultAcknowledgeable`): `Acknowledge` plus result JSON, spliced raw (big integers intact) into the outcome and the completed record's new optional `result` field (#33)
-- `AcknowledgeResult` with invalid JSON returns `false` and changes nothing. No size limit here (VarMQ caps at 64 KiB) (#33)
-- Job cancel, as varmq's `spec/redis-storage.md` 1.7.0 section 6.14, on both kinds: `contract.JobCanceller`, `CancelNotifier`, `CancelAcknowledgeable` (#33)
-- `CancelJob(id)`, one script: a record that ended (`completed`/`failed`/`cancelled`) returns `contract.ErrJobEnded` and changes nothing; an empty id is an error (#33)
-- Else it prunes expired marks, runs `ZADD <key>:cancelled <now+24h ms> id` (per-mark expiry as score; the key's `PEXPIRE` 24h is only a backstop) and `PUBLISH <key>:control cancel:<id>` (#33)
-- Unknown ids get marked too: authorize and rate-limit untrusted callers of `CancelJob` (#33)
-- Every pop (raw, single, batch; FIFO and priority), after the pause gate, skips a waiting item whose envelope id has a live mark (score > now) when `<key>:cancelled` exists (#33)
-- A skipped item: mark dropped, record `cancelled` (no `started_at`, no `errors`) in `:jobs` + `:failed` under failed retention, outcome `{"state":"cancelled","error":"cancelled"}` published, no `:stats` count; the pop takes the next item (#33)
-- An expired mark is removed and its item handed out. Items without an envelope id always go out. With no `:cancelled` key a pop costs one `EXISTS` more, nothing else (#33)
-- At most 1000 drops per script call (one `:failed` trim after them). A pop that runs out returns what it has, stays out of `:idle` and reports the rest (`remaining`) (#33)
-- Every pop call retries at once with the same ack IDs while each run shrinks `remaining`, so a cancelled backlog alone does not make a batch call return 0 items (#33)
-- A valid workflow item (spec 3: `wf` a workflow ID, `task` a task name, `undo` absent or a bool, id `wf:<wf>:<task>[:undo]`) is handed out and keeps its mark: it runs unless its workflow is cancelled (#34)
-- Any other `wf` field (crafted, null, mismatched id) is checked as a plain job (#34)
-- `OnCancel(fn)`: fn per `cancel:<id>` control message, own goroutine per call (off the pub/sub reader, no order); `stop` removes it (#33)
-- `OnCancel` drops a stale message: fn runs only while `ZSCORE <key>:cancelled <id>` > now (Redis clock), so a finish or re-add (`ZREM`) before delivery calls nothing. A failed check calls fn anyway; with no callbacks, no check (#33)
-- `AcknowledgeCancelled(ackID, reason)`: as `Reject` (counted failed, failed retention, no requeue), record and outcome state `cancelled`, `error` the reason (#33)
-- `Acknowledge`, `AcknowledgeResult`, `Reject` and a pushing `EnqueueOnce` drop the id's cancel mark (`ZREM`); the 1s sweep prunes expired marks; `Purge` deletes `<key>:cancelled` (#33)
-- `WatchOutcome` takes `cancelled` as final (a record without `errors` reports error `cancelled`) (#33)
+- `Dequeue` (no ack) is a script on both kinds, to check the pause (#32)
+- Group commit: overlapping finishes of one object run as one script, overlapping FIFO pushes as one push script. No timer: a lone call runs at once. Max 256 per call; a failed call fails its whole batch (#42)
+- Throughput against 1.5.x: many producers faster, as overlapping pushes and finishes batch; one producer slower, as it has no batch to share and each push also wakes an idle consumer (#33, #42)
+- Mixed versions: pause holds only once every consumer runs this version; every consumer of a queue that carries workflow tasks must run it (#32, #34)
+- **Upgrade, ACL users:** new scripts need `+evalsha +eval`; `WorkflowCounts` needs `+multi +exec +zcard +zcount +zscan +zrem +zscore +hget +zadd`; `Runnable` writes (`+hget +hmget +hset +time`); `Instances` needs `+time +zrange +hgetall +multi +exec` (#30, #41)
+
+### Removed
+
+- **Breaking:** `NewDistributedQueue`, `NewDistributedPriorityQueue`, the `DistributedQueue` and `DistributedPriorityQueue` aliases, `dq.Queue`, `dpq.PriorityQueue` and `SetAckTimeout`: use `NewQueue`, `NewPriorityQueue`, `Queue`, `PriorityQueue` and `SetVisibilityTimeout` (#40)
 
 ## [1.5.1] - 2026-10-31
 
