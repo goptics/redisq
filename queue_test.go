@@ -4195,8 +4195,8 @@ func TestWorkflowRunnableNoWrite(t *testing.T) {
 	assert.Equal(t, contract.WorkflowCompensated, e.record("und").State)
 }
 
-// A heal over many ZSCAN pages (skiplist, not listpack), with Submit and
-// Cancel at work, leaves each workflow's score at its hash's state.
+// A heal over many ZSCAN pages (not the one-page listpack/ziplist), with
+// Submit and Cancel at work, leaves each workflow's score at its hash's state.
 func TestWorkflowCountsHealPages(t *testing.T) {
 	e := newWFTest(t)
 	ctx := t.Context()
@@ -4209,7 +4209,8 @@ func TestWorkflowCountsHealPages(t *testing.T) {
 		}
 	}
 	require.NoError(t, c.Del(ctx, states).Err())
-	require.Equal(t, "skiplist", c.ObjectEncoding(ctx, e.store.indexKey()).Val())
+	// skiplist before Redis 8.12, btree from 8.12; both page.
+	require.NotContains(t, []string{"listpack", "ziplist"}, c.ObjectEncoding(ctx, e.store.indexKey()).Val())
 
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
