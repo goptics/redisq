@@ -251,7 +251,7 @@ Wire rules for hand-written glue [research, R2 §4, §7; R4]:
 
 | # | Risk | Rank | Status | Mitigation |
 |---|---|---|---|---|
-| 1 | Event-loop stall > heartbeat/presence window → requeue → duplicate run | High | [research, R3; sqliteq §6.4] | D7 docs + loop-delay stat; worker-thread heartbeat later |
+| 1 | Event-loop stall > heartbeat/presence window → requeue → duplicate run | High | [research, R3; sqliteq §6.4] | D7 docs + lag warning via `onError` (built); worker-thread heartbeat later |
 | 2 | Outcome `result` string vs raw JSON → Go waiter hangs to timeout (default keeps no completed records, message is the only carrier) | High | [code] types + Lua; [research, R4] | D8c + interop A/B |
 | 3 | Instance Record camelCase or `null` arrays → ghosts; dead instance never "lost" | High | [code] | D8d + §4 rules + interop F |
 | 4 | `t:` layout mismatch → Go pushes a corrupt undo envelope | High | [code] `workflow.go:485-488` | D9.1 before phase 3 |
@@ -409,12 +409,20 @@ Built differently from §4 or Go; behaviour on the wire unchanged.
 
 Verified since (local runs): node-redis 6.4 (`@redis/client`) on Node and Bun against Redis 7.4, Node against Redis 7.2; pub/sub resubscribe after `CLIENT KILL TYPE pubsub` on Node and Bun.
 
+## Deviations (remaining items)
+
+- Event-loop lag: a warning, not a stat. The 1 s timer that renews every heartbeat measures its own drift (`Date.now()`); a run late by over half the shortest effective heartbeat timeout (5 s floor) of the open queues → `onError` once per stall, at most once a minute (D7 said `monitorEventLoopDelay` stat: works on Bun 1.4.5 too, but drift is the heartbeat gap itself, no histogram). A wall-clock step can warn once falsely.
+- Fake-timer deadline test: heartbeat, visibility and presence deadlines run on Redis `TIME` inside Lua, so no client timer drives them. The test fakes the one client-side deadline, the lag check (`node:test` `mock.timers`, `setInterval` + `Date`; same on Node and Bun).
+- Spec drift test (`interop.test.ts`): byte-equal to `git show <commit>:spec/redis-storage.md` in `VARMQ_DIR` or `.varmq`. Commit `c64fbab4` is not on GitHub yet: CI checks out varmq with `fetch-depth: 0`, but the test skips there until it is pushed.
+- Release: `make release-ts VERSION=typescript/vX.Y.Z` checks the version, typechecks, builds, runs Node + Bun tests; it does not tag or push (Go `make release` does both). `typescript-release.yml` on `typescript/v*`: `bun install --frozen-lockfile`, not `npm ci` (no `package-lock.json`; `bun.lock` is the CI lockfile); builds varmq from source until `@goptics/varmq` is on npm.
+
 ## 11. Not built yet
 
-- Vendored `spec/` + spec drift test (§6.6).
-- Event-loop-delay stat (single event loop risk, §5).
-- Fake-timer deadline test (§6.2).
-- `make release-ts` (§6.6).
-- Go-style 3 s read timeout on every command (node-redis has none by default; only the close release sets one).
 - `JobReader` (`job(id)`).
 - Capacity.
+
+## 12. Won't do
+
+| Item | Why |
+|---|---|
+| Go-style 3 s read timeout on every command | node-redis 6.4 has no read timeout that fits. `socket.socketTimeout` is an idle timer: it closes the subscriber (quiet between messages) and reconnects it. `commandOptions` `timeout` + `rejectInFlight` drops the reply but keeps the connection, and the command still runs on Redis: a pop moves items to `:nacked` that no one sees (back after visibility or heartbeat), a timed-out enqueue retried runs twice. On the one pipelined command client, a slow script (purge, 5 min bound) times out every command behind it. Go closes the connection on a read timeout; node-redis cannot. Default `commandOptions.timeout` 5 000 ms already bounds commands not yet written (offline queue); the close release sets 3 s with `rejectInFlight`. |
