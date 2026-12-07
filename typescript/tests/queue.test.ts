@@ -1129,6 +1129,25 @@ describe("redisq group commit", () => {
     }
   })
 
+  test("a batch still queued at close fails, as Go; the release hands its items back", async () => {
+    const s = await spied(ns())
+    try {
+      const q = await s.qs.queue("g")
+      for (let i = 0; i < 3; i++) assert.ok(await q.enqueue(job(i), ""))
+      const { items } = await q.dequeueBatchWithAckIds(3)
+      const acks = items.map((it) => q.acknowledge(it.ackId))
+      const pushed = [q.enqueue(job(9), ""), q.enqueue(job(10), "")]
+      await q.close()
+      assert.deepEqual(await Promise.all(acks), [true, false, false])
+      assert.deepEqual(await Promise.all(pushed), [true, false])
+      assert.deepEqual(s.of("settleBatch"), [])
+      assert.deepEqual(s.of("listPushWakeN"), [1, 1, 1, 1], "the refused batch makes no call")
+      assert.equal(await raw.sendCommand(["LLEN", q.queueId()]), 3, "job 9 and the two unsettled items")
+    } finally {
+      await s.close()
+    }
+  })
+
   test("priority pushes are not batched", async () => {
     const s = await spied(ns())
     try {

@@ -103,6 +103,7 @@ interface Finish {
 }
 
 const bytes = (s: string) => Buffer.byteLength(s)
+const refused = (batch: unknown[]) => Promise.resolve(batch.map(() => false))
 
 const ms = (n: number) => Math.max(0, Math.floor(n))
 
@@ -155,10 +156,11 @@ export class RedisQueue
   private pauseKicked = false
   private readonly pauseHooks = new Set<(paused: boolean) => void>()
   private readonly cancelHooks = new Set<(jobId: string) => void>()
-  // group commits (Go pushes, oncePushes, finishes; group.ts)
-  private readonly pushes = new Group<string>((items) => this.pushBatch(items))
-  private readonly oncePushes = new Group<[id: string, data: string]>((items) => this.pushOnceBatch(items))
-  private readonly finishes = new Group<Finish>((batch) => this.settle(batch))
+  // group commits (Go pushes, oncePushes, finishes; group.ts). A batch that
+  // starts after close fails, as Go's (Close cancels the context it runs on).
+  private readonly pushes = new Group<string>((items) => (this.closed ? refused(items) : this.pushBatch(items)))
+  private readonly oncePushes = new Group<[id: string, data: string]>((items) => (this.closed ? refused(items) : this.pushOnceBatch(items)))
+  private readonly finishes = new Group<Finish>((batch) => (this.closed ? refused(batch) : this.settle(batch)))
   private beating = false
   private ticking = false
   private ticks = 0
