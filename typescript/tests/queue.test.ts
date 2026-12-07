@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { after, describe, test } from "node:test"
+import { after, describe, mock, test } from "node:test"
 import { strict as assert } from "node:assert"
 import { createClient } from "@redis/client"
 import {
@@ -935,6 +935,35 @@ describe("redisq event-loop lag", () => {
       assert.equal(lagged(errors).length, 1)
       assert.match(lagged(errors)[0]!.message, /half the heartbeat timeout \(5000 ms\)/)
     } finally {
+      await qs.close()
+    }
+  })
+
+  // Heartbeat and visibility deadlines run on Redis TIME inside Lua: no
+  // client timer to fake. The client-side deadline is the 1 s timer's lag.
+  test("fake timers: lag past half the heartbeat timeout warns, under it not; one report a minute", async () => {
+    const errors: Error[] = []
+    const qs = await RedisQueues.connect(url, { namespace: ns(), onError: (e) => errors.push(e) })
+    mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() })
+    try {
+      await qs.queue("lagfake", { heartbeatTimeout: 10_000 }) // timer made here, mocked; warns past 5 s
+      const stall = (ms: number) => {
+        mock.timers.setTime(Date.now() + ms)
+        mock.timers.tick(1_000) // the late run, then catch-up runs 0 ms apart
+      }
+      mock.timers.tick(1_000) // base run
+      stall(4_000)
+      assert.equal(lagged(errors).length, 0, "4 s late: under 5 s")
+      stall(6_000)
+      assert.equal(lagged(errors).length, 1, "6 s late: once, catch-up runs on time")
+      assert.match(lagged(errors)[0]!.message, /blocked 6000 ms/)
+      stall(6_000)
+      assert.equal(lagged(errors).length, 1, "a second stall within a minute: rate-limited")
+      stall(61_000)
+      assert.equal(lagged(errors).length, 2, "a minute on: reported again")
+      await qs.close() // mocked clearInterval clears the mocked timer
+    } finally {
+      mock.timers.reset()
       await qs.close()
     }
   })
