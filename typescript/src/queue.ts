@@ -19,10 +19,11 @@ import type {
   ResultAcknowledgeable,
 } from "@goptics/varmq"
 import { Group } from "./group.ts"
-import { recordJob, rowJob } from "./inspect.ts"
+import { recordJob, rowJob, validJSON } from "./inspect.ts"
 import { Outcomes } from "./outcome.ts"
-import { multi, run, type Arg, type Client, type Report } from "./script.ts"
-import { storeOf, targetKeys, targetsEach, untrack } from "./workflow.ts"
+import type { Report } from "./queues.ts"
+import { multi, run, type Arg, type Client } from "./script.ts"
+import { defaultRetention as wfRetention, storeOf, targetKeys, targetsEach, untrack, week, wfTries } from "./workflow.ts"
 
 /**
  * Per-queue options, all times in ms. Defaults are Go redisq's (queue.go
@@ -69,11 +70,8 @@ const maxPop = 1000
 const minHeartbeat = 5_000
 const sweepGap = 2 // s
 const presenceGrace = 2.5 // s
-const failedAge = 7 * 24 * 3_600_000
 const purgeTimeout = 300_000 // Go purgeTimeout, 5 min
 const releaseTimeout = 3_000 // Go release
-const wfTries = 3
-const wfRetention = 7 * 24 * 3_600_000 // Go defaultWFRetention
 const cjsonMaxDepth = 1000
 const cancelTTL = 24 * 3_600_000 // Go cancelTTL: a cancel mark lasts a day
 const cancelScan = 50_000 // failed records one jobs("cancelled") call reads at most
@@ -132,8 +130,9 @@ export class RedisQueue
   protected readonly base: string
   protected readonly kind: Kind
   private readonly ackPrefix = randText() + randText() // Go newOwnerID: 52 chars, ack IDs 78 bytes
-  private readonly wakePrefix: string
+  protected readonly wakePrefix: string // <base>:wake:
   private readonly wakeChannel: string
+  private readonly donePrefix: string // <base>:done:, outcome channels
   private readonly control: string // <base>:control: pause, resume, cancel messages
   private readonly outcomes: Outcomes
   private readonly vt: number // s
@@ -178,8 +177,9 @@ export class RedisQueue
     this.kind = kind
     this.wakePrefix = base + ":wake:"
     this.wakeChannel = this.wakePrefix + this.ackPrefix
+    this.donePrefix = base + ":done:"
     this.control = base + ":control"
-    this.outcomes = new Outcomes(host, base + ":jobs", base + ":done:", this.onMessage)
+    this.outcomes = new Outcomes(host, base + ":jobs", this.donePrefix, this.onMessage)
     this.vt = ms(opts.visibilityTimeout ?? 300_000) / 1000
     const hb = opts.heartbeatTimeout ?? 30_000
     this.hbt = hb > 0 ? Math.max(hb, minHeartbeat) / 1000 : 0
@@ -190,7 +190,7 @@ export class RedisQueue
       : { most: -1, age: 0 }
     this.keepFailed = opts.failedRetention
       ? { most: ms(opts.failedRetention.most), age: ms(opts.failedRetention.age) }
-      : { most: 10_000, age: failedAge }
+      : { most: 10_000, age: week }
   }
 
   /** @internal subscribes the wake channel (presence) and :control, then sweeps once, as Go start(). */
@@ -202,7 +202,7 @@ export class RedisQueue
   /** Go handle: control and outcome messages, else a wake. */
   private readonly onMessage: Listener = (message, channel) => {
     if (channel === this.control) this.controlMessage(message)
-    else if (channel.startsWith(this.base + ":done:")) this.outcomes.message(channel.slice(this.base.length + 6), message)
+    else if (channel.startsWith(this.donePrefix)) this.outcomes.message(channel.slice(this.donePrefix.length), message)
     else this.broadcast(message)
   }
 
@@ -296,7 +296,7 @@ export class RedisQueue
   }
 
   private cancelArgs(): Arg[] {
-    return [this.keepFailed.most, this.keepFailed.age, this.k("done:")]
+    return [this.keepFailed.most, this.keepFailed.age, this.donePrefix]
   }
 
   private consumerId(): string {
@@ -463,7 +463,7 @@ export class RedisQueue
     if (batch.length === 1) return [await this.settleLone(batch[0]!)]
     const kc = this.keepCompleted
     const kf = this.keepFailed
-    const args: Arg[] = [kc.most, kc.age, kf.most, kf.age, this.k("done:")]
+    const args: Arg[] = [kc.most, kc.age, kf.most, kf.age, this.donePrefix]
     for (const f of batch) args.push(f.ackId, f.state, f.reason, f.result, "")
     const keys = [
       this.k("nacked"), this.k("timeouts"), this.k("started"), this.k("attempts"), this.k("stats"),
@@ -484,7 +484,7 @@ export class RedisQueue
       this.k("jobs"), this.k(mine!), this.k(other!), this.k("cancelled"),
     ]
     if (this.kind === "prio") keys.push(this.k("prio"))
-    const res = (await run(this.host.client, "settleOne", keys, [f.ackId, f.state, f.reason, f.result, "", keep.most, keep.age, this.k("done:")])) as number
+    const res = (await run(this.host.client, "settleOne", keys, [f.ackId, f.state, f.reason, f.result, "", keep.most, keep.age, this.donePrefix])) as number
     return res >= 0
   }
 
@@ -929,13 +929,12 @@ export class RedisPriorityQueue extends RedisQueue implements IDistributedPriori
   async enqueueWithPriority(payload: string, priority: number, id: string): Promise<boolean> {
     if (this.closed || !luaDecodable(payload)) return false
     const keys = [this.base, this.k("seq"), this.k("idle"), this.k("stats")]
-    const wake = this.k("wake:")
     const c = this.host.client
     if (id === "") {
-      await run(c, "zsetPushWake", keys, [payload, 0, priority, wake])
+      await run(c, "zsetPushWake", keys, [payload, 0, priority, this.wakePrefix])
     } else {
       const once = [...keys, this.k("cancelled"), this.k("jobs"), this.k("completed"), this.k("failed"), this.k("dedup:" + id)]
-      await run(c, "zsetPushWakeOnce", once, [payload, 0, priority, wake, id, this.window])
+      await run(c, "zsetPushWakeOnce", once, [payload, 0, priority, this.wakePrefix, id, this.window])
     }
     return true
   }
@@ -999,13 +998,4 @@ function count(s: string, c: string): number {
 function hex4(s: string, i: number): number {
   const h = s.slice(i, i + 4)
   return /^[0-9a-fA-F]{4}$/.test(h) ? parseInt(h, 16) : -1
-}
-
-function validJSON(s: string): boolean {
-  try {
-    JSON.parse(s)
-    return true
-  } catch {
-    return false
-  }
 }

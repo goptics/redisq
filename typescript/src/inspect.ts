@@ -3,8 +3,18 @@ import type { JobError, JobRecord, JobState } from "@goptics/varmq"
 // Job listing (Go inspect.go, spec 7.2): jobs script rows and Job Records as
 // the core JobRecord, payload and result decoded.
 
-type Json = Record<string, unknown>
-const isObject = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v)
+export type Json = Record<string, unknown>
+export const isObject = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v)
+
+/** s parses as JSON (JSON.parse). */
+export function validJSON(s: string): boolean {
+  try {
+    JSON.parse(s)
+    return true
+  } catch {
+    return false
+  }
+}
 const time = (v: unknown): number => (Number.isSafeInteger(v) && (v as number) > 0 ? (v as number) : 0)
 
 /**

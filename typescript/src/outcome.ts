@@ -1,4 +1,5 @@
 import type { JobOutcome, OutcomeState } from "@goptics/varmq"
+import { isObject } from "./inspect.ts"
 import type { Listener, QueueHost } from "./queue.ts"
 
 // Job outcome (Go outcome.go, spec 6.13): settle scripts publish a finished
@@ -18,12 +19,14 @@ interface Watch {
   early: boolean
 }
 
-type Json = Record<string, unknown>
-const isObject = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v)
 const final = (s: unknown): s is OutcomeState => s === "completed" || s === "failed" || s === "cancelled"
 
 /** One queue object's outcome watches by job id. */
 export class Outcomes {
+  private readonly host: QueueHost
+  private readonly jobs: string
+  private readonly prefix: string // <base>:done:
+  private readonly listener: Listener
   private readonly byId = new Map<string, Set<Watch>>()
   private catching = new Set<string>() // ids the next flush reads
   private waits: Array<Promise<void>> = [] // their SUBSCRIBEs, which the read waits for
@@ -31,12 +34,12 @@ export class Outcomes {
   private sweeping = false
   private closed = false
 
-  constructor(
-    private readonly host: QueueHost,
-    private readonly jobs: string,
-    private readonly prefix: string, // <base>:done:
-    private readonly listener: Listener,
-  ) {}
+  constructor(host: QueueHost, jobs: string, prefix: string, listener: Listener) {
+    this.host = host
+    this.jobs = jobs
+    this.prefix = prefix
+    this.listener = listener
+  }
 
   /** Adds fn as a watcher of id; early, see Watch. Empty id or closed: watches nothing. */
   watch(id: string, fn: (outcome: JobOutcome) => void, early: boolean): { catchUp: () => void; cancel: () => void } {

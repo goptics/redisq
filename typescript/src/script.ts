@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import type { RedisClientType } from "@redis/client"
 import { scripts, type ScriptName } from "./scripts.gen.ts"
 
-/** Any node-redis client: modules, functions, scripts, RESP and type mapping are not used here. */
+/** Any node-redis client (no modules, functions or type mapping used); replies are read as RESP2 or RESP3. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type Client = RedisClientType<any, any, any, any, any>
 
@@ -57,6 +57,3 @@ export function multi(client: Client, cmds: readonly string[][], signal?: AbortS
   for (const c of cmds) m.addCommand(c)
   return m.exec() as Promise<unknown[]>
 }
-
-/** An error sink: RedisQueues `onError`. */
-export type Report = (error: unknown) => void

@@ -2,7 +2,7 @@ import { createClient } from "@redis/client"
 import { decodeInstanceRecord, encodeInstanceRecord, reportInstances } from "@goptics/varmq"
 import type { InstanceRecord, InstanceRegistry } from "@goptics/varmq"
 import { RedisPriorityQueue, RedisQueue, type Kind, type Listener, type QueueHost, type QueueOptions } from "./queue.ts"
-import { loadScripts, multi, run, type Client, type Report } from "./script.ts"
+import { loadScripts, multi, run, type Client } from "./script.ts"
 import { RedisWorkflowStore, fields, scored, track, type WorkflowStoreOptions } from "./workflow.ts"
 
 export interface ConnectOptions {
@@ -18,6 +18,9 @@ export interface ConnectOptions {
   /** Gets every background error (sweep, wake, subscribe, client, hooks). Default console.error. */
   onError?: (error: Error) => void
 }
+
+/** An error sink: RedisQueues `onError`. */
+export type Report = (error: unknown) => void
 
 export interface ClientOptions extends ConnectOptions {
   /** A connected node-redis client. Used, never closed here; its subscriber is a duplicate we own. */

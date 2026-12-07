@@ -22,8 +22,10 @@ import type {
   WorkflowState,
   WorkflowStore,
 } from "@goptics/varmq"
+import { validJSON } from "./inspect.ts"
 import type { Retention, RedisQueue } from "./queue.ts"
-import { multi, run, type Client, type Report } from "./script.ts"
+import type { Report } from "./queues.ts"
+import { multi, run, type Client } from "./script.ts"
 
 // Workflows (spec redis-storage.md 6.9 to 6.12, 7.3), Go workflow.go. One
 // hash redisq:[<ns>:]wf:<id> per workflow, an entry in wf:index and one in
@@ -38,17 +40,21 @@ export interface WorkflowStoreOptions {
 }
 
 // Go workflow.go constants
+/** @internal 7 days, ms: Go defaultWFRetention and the failed records' age. */
+export const week = 7 * 24 * 3_600_000
 const defaultResultLimit = 64 << 10
-const defaultRetention = 7 * 24 * 3_600_000
+/** @internal Go defaultWFRetention. */
+export const defaultRetention = week
 const maxWorkflowsScan = 10_000
 const listChunk = 200
-const wfTries = 3
+/** @internal Go wfTries: reads of a workflow's push targets before giving up. */
+export const wfTries = 3
 const healGap = 30_000
 const trimGap = 50_000
 const trimMost = 1000
 // Go newQueueBase retention, for a queue with no live object in this process
 const bareCompleted: Retention = { most: -1, age: 0 }
-const bareFailed: Retention = { most: 10_000, age: 7 * 24 * 3_600_000 }
+const bareFailed: Retention = { most: 10_000, age: week }
 
 /** Workflow states in score order: the states ZSET score is index + 1 (Go wfStates). */
 const wfStates: WorkflowState[] = ["running", "completed", "failed", "compensating", "compensated", "compensation_failed", "cancelled"]
@@ -629,15 +635,6 @@ function times(tr: TaskRecord, ea: unknown, sa: unknown, fa: unknown): void {
 function page(keys: WorkflowKey[], offset: number, want: number): WorkflowKey[] {
   keys.sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   return keys.slice(Math.min(offset, keys.length), Math.min(want, keys.length))
-}
-
-function validJSON(s: string): boolean {
-  try {
-    JSON.parse(s)
-    return true
-  } catch {
-    return false
-  }
 }
 
 /** ZRANGE WITHSCORES reply as [member, score]: RESP3 pairs or RESP2 flat. */
