@@ -7,7 +7,13 @@
 //	tsinterop enqueue <ns> <name> <b64 item>   Go Enqueue
 //	tsinterop pop <ns> <name>                  DequeueWithAckId + Acknowledge, print item
 //	tsinterop hold <ns> <name> <close|die>     pop without ack, then Close or exit
-//	tsinterop stats <ns> <name>                QueueStats + completed Jobs
+//	tsinterop stats <ns> <name>                QueueStats + completed and failed Jobs
+//	tsinterop pause|resume <ns> <name>         Pause or Resume
+//	tsinterop cancel <ns> <name> <id>          CancelJob, print whether it had ended
+//	tsinterop result <ns> <name> <b64 result>  pop one item, AcknowledgeResult
+//	tsinterop watch <ns> <name> <id>           WatchOutcome, print a ready line, then the outcome
+//	tsinterop instances <ns> <id> <queue id>   report instance id (worker go-w on queue id)
+//	                                           every 1s until Instances() lists 2 live, print them, exit without Close
 //
 // REDIS_URL picks the server. Output: one JSON document on stdout.
 package main
@@ -16,6 +22,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -35,8 +42,12 @@ func main() {
 	}
 	url := os.Getenv("REDIS_URL")
 	cmd, ns, rest := os.Args[1], os.Args[2], os.Args[3:]
-	if cmd == "dump" {
+	switch cmd {
+	case "dump":
 		out(dump(url, ns))
+		return
+	case "instances":
+		instances(url, ns, rest[0], rest[1])
 		return
 	}
 	qs := redisq.New(url, redisq.WithNamespace(ns))
@@ -93,10 +104,87 @@ func main() {
 		check(err)
 		jobs, err := q.Jobs(ctx, contract.JobCompleted, 0, 10)
 		check(err)
+		failed, err := q.Jobs(ctx, contract.JobFailed, 0, 10)
+		check(err)
 		check(q.Close())
-		out(map[string]any{"stats": st, "completed": jobs})
+		out(map[string]any{"stats": st, "completed": jobs, "failed": failed})
+	case "pause", "resume":
+		q := qs.NewQueue(rest[0])
+		if cmd == "pause" {
+			check(q.Pause())
+		} else {
+			check(q.Resume())
+		}
+		check(q.Close())
+		out(map[string]bool{"ok": true})
+	case "cancel":
+		q := qs.NewQueue(rest[0])
+		err := q.CancelJob(rest[1])
+		if err != nil && !errors.Is(err, contract.ErrJobEnded) {
+			fail(err)
+		}
+		check(q.Close())
+		out(map[string]bool{"ended": err != nil})
+	case "result":
+		res, err := base64.StdEncoding.DecodeString(rest[1])
+		check(err)
+		q := qs.NewQueue(rest[0])
+		_, ok, ack := q.DequeueWithAckId()
+		if !ok {
+			fail(fmt.Errorf("result: queue empty"))
+		}
+		acked := q.AcknowledgeResult(ack, res)
+		check(q.Close())
+		out(map[string]bool{"acked": acked})
+	case "watch":
+		q := qs.NewQueue(rest[0])
+		got := make(chan contract.JobOutcome, 1)
+		q.WatchOutcome(rest[1], func(o contract.JobOutcome) { got <- o })
+		out(map[string]bool{"ready": true})
+		select {
+		case o := <-got:
+			var decoded any
+			if o.Result != nil {
+				check(json.Unmarshal(o.Result, &decoded))
+			}
+			check(q.Close())
+			out(map[string]any{"outcome": o, "decoded": decoded})
+		case <-time.After(20 * time.Second):
+			fail(fmt.Errorf("watch: no outcome for %q", rest[1]))
+		}
 	default:
 		fail(fmt.Errorf("unknown command %q", cmd))
+	}
+}
+
+// instances is scenario F's Go side: varmq's instance source stand-in (one
+// worker go-w bound to queueID), reports every second, and Instances()
+// until it lists two live records. It exits without Close, so the record
+// stays live (3 intervals) for the TS side to read.
+func instances(url, ns, id, queueID string) {
+	started := time.Now().UnixMilli()
+	contract.SetInstanceSource(func() contract.InstanceRecord {
+		return contract.InstanceRecord{ID: id, Host: "go-host", PID: os.Getpid(), Version: "go", StartedAt: started,
+			Workers: []contract.InstanceWorker{{Name: "go-w", Status: "Running", Concurrency: 3, NumIdleWorkers: 3, QueueIDs: []string{queueID}}}}
+	})
+	qs := redisq.New(url, redisq.WithNamespace(ns), redisq.WithInstanceReports(time.Second))
+	reg := qs.(contract.InstanceRegistry)
+	for end := time.Now().Add(15 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		recs, err := reg.Instances(context.Background())
+		check(err)
+		live := 0
+		for _, r := range recs {
+			if !r.Lost {
+				live++
+			}
+		}
+		if live >= 2 {
+			out(recs)
+			os.Exit(0)
+		}
+		if time.Now().After(end) {
+			fail(fmt.Errorf("instances: %d live after 15s", live))
+		}
 	}
 }
 

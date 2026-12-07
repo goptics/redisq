@@ -1,11 +1,24 @@
 // Go <-> TS on one Redis (design doc 6.3): K key parity, A Go->TS, B TS->Go,
-// C Go owner gone -> TS picks up. Drives internal/tsinterop with `go run`.
-import { describe, test } from "node:test"
+// C Go owner gone -> TS picks up, F instance records, G Go pause/cancel ->
+// TS, outcomes both ways. Drives internal/tsinterop with `go run`.
+import { after, describe, test } from "node:test"
 import { strict as assert } from "node:assert"
-import { execFile } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
+import { createInterface } from "node:readline"
 import { fileURLToPath } from "node:url"
+import { createClient } from "@redis/client"
+import {
+  JobCancelledError,
+  ProducerErrQueue,
+  Worker,
+  getInstanceId,
+  serializeJob,
+  setInstanceId,
+  type JobOutcome,
+} from "@goptics/varmq"
 import { RedisQueues, type RedisQueue } from "../src/index.ts"
 import { randText } from "../src/queue.ts"
+import type { Client } from "../src/script.ts"
 
 const url = process.env.REDIS_URL
 if (!url) throw new Error("REDIS_URL not set: run through npm test (tests/with-redis.mjs)")
@@ -20,6 +33,34 @@ function go(...args: string[]): Promise<string> {
       err ? reject(new Error(`go ${args.join(" ")}: ${stderr || err.message}`)) : resolve(stdout),
     )
   })
+}
+
+/** Runs the Go helper as a stream: line() resolves its next stdout line. */
+function goStream(...args: string[]): { line: () => Promise<string>; exited: Promise<void> } {
+  const child = spawn("go", ["run", "./internal/tsinterop", ...args], { cwd: root, env: process.env })
+  let stderr = ""
+  child.stderr.on("data", (d: Buffer) => (stderr += d.toString()))
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+  const exited = new Promise<void>((resolve) => child.on("close", () => resolve()))
+  return {
+    line: async () => {
+      const r = await lines.next()
+      if (r.done) throw new Error(`go ${args.join(" ")}: no output: ${stderr}`)
+      return r.value
+    },
+    exited,
+  }
+}
+
+const raw: Client = createClient({ url })
+raw.on("error", () => {})
+await raw.connect()
+after(() => raw.close())
+
+/** Subscribers of channel (PUBSUB NUMSUB; RESP3 map or RESP2 pairs). */
+async function numsub(channel: string): Promise<number> {
+  const r = (await raw.sendCommand(["PUBSUB", "NUMSUB", channel])) as unknown
+  return Number(Array.isArray(r) ? r[1] : (r as Record<string, unknown>)[channel])
 }
 
 async function until<T>(fn: () => Promise<T | null>, ms = 15_000): Promise<T> {
@@ -165,4 +206,139 @@ describe("Go interop", { timeout: 300_000 }, () => {
       }
     })
   }
+
+  test("F: Go and TS report instances in one namespace; each lists both", async () => {
+    const n = ns()
+    const tsId = "ts-" + randText().slice(0, 8)
+    const goId = "go-" + randText().slice(0, 8)
+    const name = "f-" + randText().slice(0, 8)
+    const prev = getInstanceId()
+    setInstanceId(tsId)
+    const qs = await RedisQueues.connect(url, { namespace: n, instanceReports: 1_000 })
+    setInstanceId(prev)
+    const worker = new Worker<number>(() => {}, { name, concurrency: 2 })
+    try {
+      const q = await qs.queue("f")
+      worker.withQueue(q)
+      const mine = (r: { id: string; workers: Array<{ name: string; queueIds: string[] }> }) => r.id === tsId && r.workers.some((w) => w.name === name && w.queueIds.length > 0)
+      await until(async () => ((await qs.instances()).some(mine) ? true : null))
+
+      const seen = JSON.parse(await go("instances", n, goId, q.queueId())) as Array<{ id: string; lost?: boolean; interval_ms: number; workers: Array<{ name: string; concurrency: number; queue_ids: string[] }> }>
+      const tsRec = seen.find((r) => r.id === tsId)!
+      assert.equal(tsRec.lost, undefined, "live")
+      assert.equal(tsRec.interval_ms, 1_000)
+      assert.deepEqual(tsRec.workers.filter((w) => w.name === name).map((w) => [w.concurrency, w.queue_ids]), [[2, [q.queueId()]]])
+      assert.ok(seen.some((r) => r.id === goId))
+
+      const both = await qs.instances()
+      const goRec = both.find((r) => r.id === goId)!
+      assert.equal(goRec.lost, false)
+      assert.deepEqual(goRec.workers, [{ name: "go-w", status: "Running", concurrency: 3, numProcessing: 0, numIdleWorkers: 3, completed: 0, successful: 0, failed: 0, queueIds: [q.queueId()] }])
+      assert.equal(both.find((r) => r.id === tsId)?.lost, false)
+    } finally {
+      await worker.stopAndWait()
+      await qs.close()
+    }
+  })
+
+  test("G: Go Pause stops a TS consumer within 1 s; Resume wakes it", async () => {
+    const n = ns()
+    const consumer = await RedisQueues.connect(url, { namespace: n })
+    const producer = await RedisQueues.connect(url, { namespace: n })
+    const seen: number[] = []
+    const worker = new Worker<number>(async (job) => {
+      seen.push(job.data)
+    }, 2)
+    try {
+      const cq = await consumer.queue("g")
+      worker.withQueue(cq)
+      const pq = await producer.queue("g")
+      await go("pause", n, "g")
+      await until(async () => (cq.paused() ? true : null), 1_000)
+      for (let i = 0; i < 3; i++) ok(await pq.enqueue(serializeJob(`g${i}`, i), ""))
+      await new Promise((r) => setTimeout(r, 1_500))
+      assert.deepEqual(seen, [])
+      await go("resume", n, "g")
+      await until(async () => (seen.length === 3 ? true : null), 5_000)
+    } finally {
+      await worker.stopAndWait()
+      await consumer.close()
+      await producer.close()
+    }
+  })
+
+  test("G: Go CancelJob reaches a running TS job and drops a waiting one at TS pop", async () => {
+    const n = ns()
+    const consumer = await RedisQueues.connect(url, { namespace: n })
+    const producer = await RedisQueues.connect(url, { namespace: n })
+    let started = (): void => {}
+    const running = new Promise<void>((resolve) => (started = resolve))
+    const worker = new Worker<string>(async (job) => {
+      started()
+      await new Promise((_, reject) => job.signal.addEventListener("abort", () => reject(new JobCancelledError())))
+    }, 1)
+    try {
+      worker.withQueue(await consumer.queue("gc"))
+      const pq = await producer.queue("gc")
+      const job = await new ProducerErrQueue<string>(pq).add("work", { jobId: "c1" })
+      await running
+      assert.deepEqual(JSON.parse(await go("cancel", n, "gc", "c1")), { ended: false })
+      assert.ok((await job!.err()) instanceof JobCancelledError)
+      await worker.stopAndWait()
+
+      // waiting: no consumer runs; TS's own pop drops it
+      ok(await pq.enqueue(serializeJob("w1", "x"), "w1"))
+      const dropped = new Promise<JobOutcome>((resolve) => pq.watchOutcome("w1", resolve))
+      await go("cancel", n, "gc", "w1")
+      assert.equal(await pq.dequeue(), null)
+      assert.deepEqual(await dropped, { id: "w1", state: "cancelled", error: "cancelled" })
+      assert.deepEqual(JSON.parse(await go("cancel", n, "gc", "w1")), { ended: true })
+
+      const st = JSON.parse(await go("stats", n, "gc"))
+      assert.deepEqual(st.stats.totals, { submitted: 2, completed: 0, failed: 1 }, "the run counts failed, the drop counts nothing")
+      assert.deepEqual(st.failed.map((j: { id: string; state: string }) => [j.id, j.state]), [["w1", "cancelled"], ["c1", "cancelled"]])
+    } finally {
+      await worker.stopAndWait()
+      await consumer.close()
+      await producer.close()
+    }
+  })
+
+  const result = '{"n":1,"s":"<&>","big":9007199254740993}'
+
+  test("outcome: TS acknowledgeResult reaches Go WatchOutcome, bytes raw", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n })
+    try {
+      const q = await qs.queue("o")
+      const g = goStream("watch", n, "o", "o1")
+      assert.deepEqual(JSON.parse(await g.line()), { ready: true })
+      await until(async () => ((await numsub(q.queueId() + ":done:o1")) > 0 ? true : null))
+      ok(await q.enqueue(serializeJob("o1", 1), "o1"))
+      ok(await q.acknowledgeResult((await q.dequeue())!.ackId, result)) // no completed record: the message is the only carrier
+      const line = await g.line()
+      await g.exited
+      assert.ok(line.includes(`"result":${result}`), line)
+      const got = JSON.parse(line)
+      assert.deepEqual([got.outcome.id, got.outcome.state], ["o1", "completed"])
+      assert.deepEqual(got.decoded, JSON.parse(result))
+    } finally {
+      await qs.close()
+    }
+  })
+
+  test("outcome: Go AcknowledgeResult reaches TS watchOutcome, decoded", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n })
+    try {
+      const q = await qs.queue("o")
+      const got = new Promise<JobOutcome>((resolve) => q.watchOutcome("o2", resolve))
+      await until(async () => ((await numsub(q.queueId() + ":done:o2")) > 0 ? true : null))
+      ok(await q.enqueue(serializeJob("o2", 2), "o2"))
+      assert.deepEqual(JSON.parse(await go("result", n, "o", b64(result))), { acked: true })
+      assert.deepEqual(await got, { id: "o2", state: "completed", result: JSON.parse(result) })
+    } finally {
+      await qs.close()
+    }
+  })
 })
