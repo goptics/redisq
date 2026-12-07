@@ -177,6 +177,22 @@ describe("redisq adapter", () => {
     }
   })
 
+  test("scripts are loaded at connect and again after a reconnect", async () => {
+    const shas = Object.values(scripts).map((text) => createHash("sha1").update(text).digest("hex"))
+    const loaded = async () => ((await raw.sendCommand(["SCRIPT", "EXISTS", ...shas])) as number[]).every((x) => x === 1)
+    await raw.sendCommand(["SCRIPT", "FLUSH"])
+    const qs = await RedisQueues.connect(url, { namespace: ns(), onError: () => {} })
+    try {
+      assert.equal(await loaded(), true, "at connect")
+      await raw.sendCommand(["SCRIPT", "FLUSH"])
+      const client = (qs as unknown as { client: Client }).client
+      await raw.sendCommand(["CLIENT", "KILL", "ID", String(await client.sendCommand(["CLIENT", "ID"]))])
+      await until(async () => ((await loaded()) ? true : null), 5_000)
+    } finally {
+      await qs.close()
+    }
+  })
+
   test("enqueue (plain and with an id) and cancelJob of one object reach Redis in call order", async () => {
     const qs = await RedisQueues.connect(url, { namespace: ns() })
     try {
@@ -285,11 +301,33 @@ describe("redisq adapter", () => {
     await q.enqueue(serializeJob("a", 1), "")
     assert.ok(await q.dequeue())
     await raw.sendCommand(["CLIENT", "PAUSE", "4000", "WRITE"]) // scripts and SREM wait, no reply
+    try {
+      const t0 = Date.now()
+      await assert.rejects(qs.close(), /timed out/)
+      const took = Date.now() - t0
+      assert.ok(took >= 2_900 && took < 3_900, `close took ${took} ms`)
+    } finally {
+      await raw.sendCommand(["CLIENT", "UNPAUSE"])
+    }
+  })
+
+  test("close rethrows a connection's close error at once, not as a timeout", async () => {
+    const qs = await RedisQueues.connect(url, { namespace: ns() })
+    const sub = (qs as unknown as { sub: Client }).sub
+    sub.close = () => Promise.reject(new Error("close boom"))
     const t0 = Date.now()
-    await assert.rejects(qs.close(), /timed out/)
-    const took = Date.now() - t0
-    assert.ok(took >= 2_900 && took < 3_900, `close took ${took} ms`)
-    await raw.sendCommand(["CLIENT", "UNPAUSE"])
+    await assert.rejects(qs.close(), /close boom/)
+    assert.ok(Date.now() - t0 < 2_000)
+    assert.equal(sub.isOpen, false, "destroyed")
+  })
+
+  test("a bad URL rejects without echoing it (password)", async () => {
+    await assert.rejects(RedisQueues.connect("redis://user:s3cret@[::1"), (e: Error) => {
+      assert.equal(e.message, "redisq: invalid Redis URL")
+      assert.equal(e.cause, undefined)
+      assert.ok(!JSON.stringify(e).includes("s3cret") && !String(e.stack).includes("s3cret"))
+      return true
+    })
   })
 
   test("an injected client is used and never closed", async () => {
@@ -765,6 +803,29 @@ describe("redisq results, outcomes, cancel, pause, inspection, instances", () =>
     } finally {
       await qs.close()
       await peer.close()
+    }
+  })
+
+  test("an onError that throws falls back to console.error", async () => {
+    const logged: unknown[][] = []
+    const log = console.error
+    console.error = (...a: unknown[]) => void logged.push(a)
+    const qs = await RedisQueues.connect(url, {
+      namespace: ns(),
+      onError: () => {
+        throw new Error("sink boom")
+      },
+    })
+    try {
+      const q = await qs.queue("sink")
+      q.subscribe(() => {
+        throw new Error("listener boom")
+      })
+      await q.enqueue(serializeJob("a", 1), "")
+      await until(async () => (logged.some((a) => a.some((v) => v instanceof Error && v.message === "sink boom")) ? true : null), 5_000)
+    } finally {
+      console.error = log
+      await qs.close()
     }
   })
 })

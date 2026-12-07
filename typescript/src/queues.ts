@@ -2,7 +2,7 @@ import { createClient } from "@redis/client"
 import { decodeInstanceRecord, encodeInstanceRecord, reportInstances } from "@goptics/varmq"
 import type { InstanceRecord, InstanceRegistry } from "@goptics/varmq"
 import { RedisPriorityQueue, RedisQueue, type Kind, type Listener, type QueueHost, type QueueOptions } from "./queue.ts"
-import { multi, run, type Client, type Report } from "./script.ts"
+import { loadScripts, multi, run, type Client, type Report } from "./script.ts"
 import { RedisWorkflowStore, fields, scored, track, type WorkflowStoreOptions } from "./workflow.ts"
 
 export interface ConnectOptions {
@@ -84,8 +84,18 @@ export class RedisQueues implements InstanceRegistry {
       throw new Error(`redisq: instance report interval ${every} ms must be from 1_000 to 60_000`)
     }
     const onError = opts.onError ?? ((error: Error) => console.error("redisq:", error))
-    const report: Report = (error) => onError(error instanceof Error ? error : new Error(String(error)))
-    const start = (qs: RedisQueues): RedisQueues => {
+    const report: Report = (error) => {
+      const e = error instanceof Error ? error : new Error(String(error))
+      try {
+        onError(e)
+      } catch (thrown) {
+        console.error("redisq: onError threw:", thrown, "on", e) // a throwing sink must not kill a timer or the pub/sub reader
+      }
+    }
+    const start = async (qs: RedisQueues): Promise<RedisQueues> => {
+      // EVALSHA finds every script from the first call: no NOSCRIPT, no EVAL resend out of call order
+      await loadScripts(qs.client).catch(report) // not loaded: EVALSHA falls back to EVAL
+      qs.client.on("ready", qs.reload) // a reconnect may be to a restarted Redis, cache empty
       if (every !== undefined) {
         const stop = new AbortController()
         qs.reports = { stop, done: reportInstances(qs, every, { signal: stop.signal }).catch(report) }
@@ -130,6 +140,8 @@ export class RedisQueues implements InstanceRegistry {
     }
     return start(new RedisQueues(client, sub, true, ns, at.addr, at.db, report))
   }
+
+  private readonly reload = (): void => void loadScripts(this.client).catch(this.report)
 
   /** FIFO queue `name`. Resolves once its wake channel is subscribed (the sweep then sees this owner present). */
   async queue(name: string, options?: QueueOptions): Promise<RedisQueue> {
@@ -286,6 +298,7 @@ export class RedisQueues implements InstanceRegistry {
   }
 
   private async shut(): Promise<void> {
+    this.client.off("ready", this.reload)
     this.wfStore?.close()
     if (this.timer) clearInterval(this.timer)
     this.timer = null
@@ -303,11 +316,27 @@ export class RedisQueues implements InstanceRegistry {
     const timeout = new Promise<null>((resolve) => {
       bound = setTimeout(() => resolve(null), closeBound)
     })
-    const results = await Promise.race([work.catch(() => null), timeout])
-    clearTimeout(bound)
+    const destroy = () => {
+      for (const c of conns) {
+        try {
+          c.destroy()
+        } catch {
+          // closed already
+        }
+      }
+    }
+    let results: Awaited<typeof work> | null
+    try {
+      results = await Promise.race([work, timeout])
+    } catch (error) {
+      destroy() // a connection's close failed: drop what is left, keep its error
+      throw error
+    } finally {
+      clearTimeout(bound)
+    }
     if (results === null) {
       // stalled or unreachable Redis: drop the connections; unacked items come back by heartbeat
-      for (const c of conns) c.destroy()
+      destroy()
       work.catch(() => {})
       throw new Error("redisq: close timed out; connections destroyed")
     }
@@ -333,7 +362,12 @@ function ownClient(url: string, report: Report): Client {
 
 /** Go redis.ParseURL Addr and DB: host:port (defaults localhost:6379), db from the path. */
 function urlAddr(url: string): { addr: string; db: number } {
-  const u = new URL(url)
+  let u: URL
+  try {
+    u = new URL(url)
+  } catch {
+    throw new Error("redisq: invalid Redis URL") // no input, no cause: the URL may hold a password
+  }
   const db = Number(u.pathname.replace(/^\//, "") || "0")
   return { addr: `${u.hostname || "localhost"}:${u.port || "6379"}`, db: Number.isInteger(db) ? db : 0 }
 }
