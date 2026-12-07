@@ -1,6 +1,8 @@
 # redisq → TypeScript: design
 
-Date: 2026-12-07. Status: proposal, no code. Source: redisq main @ `6fa4e41` (v1.6.0, spec `redis-storage.md` 1.10.0). Target: adapter for `@goptics/varmq` TS port (goptics/varmq#213, open).
+Date: 2026-12-07. Status: phases 1-4 built (local, unpushed). Source: redisq main @ `6fa4e41` (v1.6.0, spec `redis-storage.md` 1.10.0). Target: adapter for `@goptics/varmq` TS port (goptics/varmq#213, open).
+
+Spec 1.10.1 (`t:<task>` bytes, D9.1; plan hash note): varmq branch `docs/spec-workflow-task-bytes`, commit `c64fbab4`, unmerged (local only, not on GitHub yet).
 
 Evidence tags:
 - **[code]** checked in source for this doc.
@@ -25,7 +27,7 @@ Size: Go non-test 5 654 lines [code], of which ~1 060 Lua inside raw strings [co
 Compatibility line (README):
 
 ```
-@goptics/redisq 0.1.x ↔ @goptics/varmq ^0.1 ↔ redis-storage 1.10.0 ↔ redisq Go v1.6.x ↔ Redis 7.2+
+@goptics/redisq 0.1.x ↔ @goptics/varmq ^0.1 ↔ redis-storage 1.10.1 (pending varmq merge) ↔ redisq Go v1.6.x ↔ Redis 7.2+
 ```
 
 ## 1. Goals / non-goals
@@ -167,8 +169,9 @@ import { RedisQueues } from "@goptics/redisq"
 const qs = await RedisQueues.connect("redis://localhost:6379", {
   namespace: "shop",           // Go WithNamespace
   instanceReports: 5_000,      // Go WithInstanceReports, ms; calls core reportInstances
-  // client: existingClient,   // optional node-redis client; never closed by the adapter
 })
+// or, own node-redis client (separate overload; used, never closed by the adapter):
+// const qs = await RedisQueues.connect({ client: existingClient, namespace: "shop" })
 
 // async: wake channel subscribed before first pop, so the sweep sees this owner present
 const emails = await qs.queue("emails", { visibilityTimeout: 300_000 })
@@ -363,7 +366,7 @@ Built differently from §4 or Go; behaviour on the wire unchanged.
 
 ## Deviations (phase 4)
 
-- `group.ts` = Go `group.go`. One group per queue object per kind: FIFO `enqueue` → `listPushWakeN`, `enqueue` with id → `listPushOnceN`, `acknowledge`/`acknowledgeResult`/`reject`/`acknowledgeCancelled` → `settleBatch` (`settleOne` for a lone finish). Leader sends in its own tick; callers of that tick after it go in the next call. Caps 256 items, 4 MiB (UTF-8 bytes of item, or reason + result). Priority pushes one call each (Go same).
+- `group.ts` = Go `group.go`. Two groups per queue object. Push chain: FIFO `enqueue` → `listPushWakeN`, `enqueue` with id → `listPushOnceN`, a batch split where the kind changes; `cancelJob` runs alone in the same chain. So calls reach Redis in call order (Go: separate push groups, `CancelJob` direct). Finishes: `acknowledge`/`acknowledgeResult`/`reject`/`acknowledgeCancelled` → `settleBatch` (`settleOne` for a lone finish). Leader sends in its own tick; callers of that tick after it go in the next call. Caps 256 items, 4 MiB (UTF-8 bytes of item, or reason + result). Priority pushes one call each (Go same).
 - Errors: a failed call rejects every caller of its batch (Go: `false` + log). Single calls rejected before too.
 - Close: a batch that starts after `close()` resolves `false` with no call (Go: `Close` cancels the context the queued call runs on). A call already in flight completes.
 - Item hint: always `""`, no hint map (ponytail). Lua decodes each item (cjson) in `settleBatch`/`settleOne`; Go passes `itemHint` read at pop. Same records. Ceiling: one cjson decode per finish on Redis; a JS hint would parse each item a second time on the event loop (the core already parses it).
@@ -382,17 +385,36 @@ Built differently from §4 or Go; behaviour on the wire unchanged.
 | worker, concurrency 64 | 50k | 57k | 81k | 57k | 92k |
 
 - Before = `b67f2fa` (single-item calls), after = group commit. Go code unchanged between them.
-- TS worker = varmq `Worker` (batch pops, credit dispatch), no-op handler; clock stops when `:stats` `completed` = n. Go worker = c goroutines, each `DequeueWithAckId` + `Acknowledge` (one-item pops), no varmq core.
+- TS worker = varmq `Worker` (batch pops, credit dispatch), no-op handler; clock stops when `:stats` `completed` = n, polled by `HGET` every 1 ms (adds load and up to ~1 ms per round). Go worker = c goroutines, each `DequeueWithAckId` + `Acknowledge` (one-item pops), no varmq core.
 - Sequential and concurrency 1 take the lone path: same within noise.
-- Concurrency 8 down ~20–30 %. Likely: before, 8 same-tick `settleOne` went in one pipelined write (one round trip); now leader alone, then 7 in one `settleBatch` (two round trips). Go has the same leader rule. Not confirmed by call counts.
+- Concurrency 8 down ~20–30 %: inside the ±20–30 % run-to-run noise. Maybe: before, 8 same-tick `settleOne` went in one pipelined write (one round trip); now leader alone, then 7 in one `settleBatch` (two round trips). Go has the same leader rule. Not confirmed by call counts.
 - 64 in flight and concurrency 64 up ~2x: one script call per batch, Redis-bound.
 - Tried: leader on a microtask (same-tick callers join it). Enqueue 64 in flight ~800k; concurrency 8 inconclusive (24k Node and Bun). Not built: Go rule kept.
 
+## Deviations (review fixes)
+
+- Scripts: `SCRIPT LOAD` of every script at connect and on each command-client reconnect (`ready`); EVALSHA → EVAL fallback kept. Go: go-redis `Script.Run` (EVALSHA, EVAL on NOSCRIPT), no preload. Ceiling: a flush mid-flight, or commands held offline across a restart, can still reorder by the EVAL resend.
+- Pub/sub: a failed `SUBSCRIBE` keeps its route, marked off; retried each 1 s tick, on subscriber `ready` and on the next listen of the channel (Go: go-redis keeps the channel and resubscribes).
+- `finishTask` drops the ack ID from the live queue objects' claims (store settles on its own connection).
+- `workflowStore`: `retention`, `resultLimit` must be safe integers > 0 (fractions now throw, were floored).
+- `jobs`: offset, limit floored and clamped to [0, 2^53 − 1]; `Infinity` limit = rest of the list (Go: int64). A Job Record with `id`/`state` absent or `null` is kept with `""` (Go zero value).
+- `onError` that throws: `console.error`. `close`: a connection's close error rethrown at once. Bad URL: `redisq: invalid Redis URL`, no input or cause (password).
+
 ## 10. Not verified
 
-- node-redis major version facts (v6, RESP3 default), Bun 1.4 Redis features, package sizes [research, R3].
-- node-redis pub/sub and reconnect on Bun.
+- Package sizes [research, R3].
 - What catches the throw at `job.ts:451-453`; whether `wait()` hangs after it.
 - npm scope ownership.
-- GitHub Actions matrix expression in `services.image`.
-- Any run against real Redis: no spike for this doc.
+- GitHub Actions matrix expression in `services.image` (`typescript-ci.yml` uses it; not run in CI yet, branch unpushed).
+
+Verified since (local runs): node-redis 6.4 (`@redis/client`) on Node and Bun against Redis 7.4, Node against Redis 7.2; pub/sub resubscribe after `CLIENT KILL TYPE pubsub` on Node and Bun.
+
+## 11. Not built yet
+
+- Vendored `spec/` + spec drift test (§6.6).
+- Event-loop-delay stat (single event loop risk, §5).
+- Fake-timer deadline test (§6.2).
+- `make release-ts` (§6.6).
+- Go-style 3 s read timeout on every command (node-redis has none by default; only the close release sets one).
+- `JobReader` (`job(id)`).
+- Capacity.
