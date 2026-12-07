@@ -178,6 +178,41 @@ describe("redisq adapter", () => {
     }
   })
 
+  test("close is bounded when Redis stalls", async () => {
+    const qs = await RedisQueues.connect(url, { namespace: ns() })
+    const q = await qs.queue("stall")
+    await q.enqueue(serializeJob("a", 1), "")
+    assert.ok(await q.dequeue())
+    await raw.sendCommand(["CLIENT", "PAUSE", "4000", "WRITE"]) // scripts and SREM wait, no reply
+    const t0 = Date.now()
+    await assert.rejects(qs.close(), /timed out/)
+    const took = Date.now() - t0
+    assert.ok(took >= 2_900 && took < 3_900, `close took ${took} ms`)
+    await raw.sendCommand(["CLIENT", "UNPAUSE"])
+  })
+
+  test("an injected client is used and never closed", async () => {
+    const n = ns()
+    const client: Client = createClient({ url })
+    client.on("error", () => {})
+    await client.connect()
+    const viaUrl = await RedisQueues.connect(url, { namespace: n })
+    const qs = await RedisQueues.connect({ client, namespace: n })
+    try {
+      const q = await qs.queue("inj")
+      assert.equal(q.scopeId(), (await viaUrl.queue("inj")).scopeId())
+      assert.equal(await q.enqueue(serializeJob("a", 1), ""), true)
+      const it = await q.dequeue()
+      assert.equal(await q.acknowledge(it!.ackId), true)
+      await qs.close()
+      assert.equal(client.isOpen, true)
+      assert.equal(await client.sendCommand(["HGET", q.queueId() + ":stats", "completed"]), "1")
+    } finally {
+      await viaUrl.close()
+      await client.close()
+    }
+  })
+
   test("a dead owner's items go to another consumer", async () => {
     const n = ns()
     const a = await RedisQueues.connect(url, { namespace: n })

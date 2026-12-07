@@ -109,8 +109,8 @@ export class RedisQueues {
   /**
    * Stops the timer, closes every open queue (hands back its unacked items),
    * then closes the subscriber and, if ours, the client. Bounded: past 3 s
-   * the connections are destroyed. Idempotent. Rejects with a queue's
-   * Redis error after the connections are closed.
+   * the connections are destroyed and it rejects. Idempotent. Rejects with a
+   * queue's Redis error after the connections are closed.
    */
   close(): Promise<void> {
     this.closing ??= this.shut()
@@ -120,18 +120,23 @@ export class RedisQueues {
   private async shut(): Promise<void> {
     if (this.timer) clearInterval(this.timer)
     this.timer = null
-    const results = await Promise.allSettled([...this.queues].map((q) => q.close()))
     const conns = this.own ? [this.sub, this.client] : [this.sub]
+    const work = (async () => {
+      const results = await Promise.allSettled([...this.queues].map((q) => q.close()))
+      await Promise.all(conns.map((c) => c.close()))
+      return results
+    })()
     let bound: ReturnType<typeof setTimeout> | undefined
-    const timeout = new Promise<never>((_, reject) => {
-      bound = setTimeout(() => reject(new Error("close timed out")), closeBound)
+    const timeout = new Promise<null>((resolve) => {
+      bound = setTimeout(() => resolve(null), closeBound)
     })
-    try {
-      await Promise.race([Promise.all(conns.map((c) => c.close())), timeout])
-    } catch {
+    const results = await Promise.race([work.catch(() => null), timeout])
+    clearTimeout(bound)
+    if (results === null) {
+      // stalled or unreachable Redis: drop the connections; unacked items come back by heartbeat
       for (const c of conns) c.destroy()
-    } finally {
-      clearTimeout(bound)
+      work.catch(() => {})
+      throw new Error("redisq: close timed out; connections destroyed")
     }
     const failed = results.find((r) => r.status === "rejected")
     if (failed) throw (failed as PromiseRejectedResult).reason

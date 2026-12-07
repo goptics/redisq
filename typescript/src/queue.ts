@@ -41,6 +41,7 @@ const sweepGap = 2 // s
 const presenceGrace = 2.5 // s
 const failedAge = 7 * 24 * 3_600_000
 const purgeTimeout = 300_000 // Go purgeTimeout, 5 min
+const releaseTimeout = 3_000 // Go release
 const wfTries = 3
 const wfRetention = 7 * 24 * 3_600_000 // Go defaultWFRetention
 const cjsonMaxDepth = 1000
@@ -343,7 +344,13 @@ export class RedisQueue implements IDistributedQueue {
   }
 
   private broadcast(action: string): void {
-    for (const fn of this.listeners) fn(action)
+    for (const fn of this.listeners) {
+      try {
+        fn(action)
+      } catch (error) {
+        report(error) // a throwing listener must not kill the pub/sub reader
+      }
+    }
   }
 
   private markIdle(): void {
@@ -468,10 +475,13 @@ export class RedisQueue implements IDistributedQueue {
     this.host.forget(this)
     const c = this.host.client
     try {
-      await c.sendCommand(["SREM", this.k("idle"), this.ackPrefix])
+      // ponytail: 3 s as Go's release, but node-redis `timeout` bounds only the wait to send
+      // (offline queue); a stalled server is bounded by RedisQueues.close
+      await c.sendCommand(["SREM", this.k("idle"), this.ackPrefix], { timeout: releaseTimeout })
       if (this.ackSeq > 0n) {
         const script = this.kind === "prio" ? "zsetRelease" : "listRelease"
-        const n = (await run(c, script, [...this.requeueKeys(), this.k("heartbeats"), this.k("presence")], [this.ackPrefix])) as number
+        const keys = [...this.requeueKeys(), this.k("heartbeats"), this.k("presence")]
+        const n = (await run(c, script, keys, [this.ackPrefix], { timeout: releaseTimeout })) as number
         if (n > 0) await this.wake(n)
       }
     } finally {
