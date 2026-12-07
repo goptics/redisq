@@ -1011,6 +1011,27 @@ describe("redisq event-loop lag", () => {
       await qs.close()
     }
   })
+
+  // The sweep takes a queue for dead (beating false) while its held jobs keep
+  // it alive: it must still count, or a stall goes unreported.
+  test("fake timers: a queue taken for dead while it holds a claim still warns", async () => {
+    const errors: Error[] = []
+    const qs = await RedisQueues.connect(url, { namespace: ns(), onError: (e) => errors.push(e) })
+    mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() })
+    try {
+      const q = await qs.queue("lagdead", { heartbeatTimeout: 5_000 })
+      await q.enqueue(serializeJob("a", 1), "")
+      await q.dequeue() // beats: this process holds a claim
+      q.beating = false // as tick does once its heartbeat lapsed
+      qs.checkLag() // base run
+      mock.timers.setTime(Date.now() + 6_000)
+      qs.checkLag() // late by 5 s, over half of 5 000 ms: the held claim still counts
+      assert.equal(lagged(errors).length, 1)
+    } finally {
+      mock.timers.reset()
+      await qs.close()
+    }
+  })
 })
 
 describe("redisq workflow store", () => {

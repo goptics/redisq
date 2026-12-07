@@ -82,7 +82,7 @@ Keys, Lua scripts (generated from Go: `src/scripts.gen.ts`), ack IDs, queue ID a
 - Payloads are JSON envelopes, bytes kept as written. Binary: base64 by hand (Go `[]byte` marshals base64). Integers > 2^53: send as string.
 - Enqueue with an id is Go `EnqueueOnce`: a repeat within the window stores nothing and resolves `true`.
 - Every process on a queue runs the same storage spec version.
-- Handlers async; CPU work in `worker_threads`. A blocked event loop misses heartbeats, and another process runs the job again. A stall over half the shortest effective `heartbeatTimeout` (min 5 000 ms; none when heartbeat is off; only queues with a consumer count) goes to `onError` (once per stall, at most once a minute).
+- Handlers async; CPU work in `worker_threads`. A blocked event loop misses heartbeats, and another process runs the job again. A stall over half the shortest effective `heartbeatTimeout` (min 5 000 ms; none when heartbeat is off; only queues where this process holds a heartbeat (it popped) or unsettled jobs count) goes to `onError` (once per stall, at most once a minute).
 
 Capacity is not supported (as Go). `JobReader` (`job(id)`) not implemented (as Go).
 
