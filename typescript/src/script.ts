@@ -30,7 +30,7 @@ export async function run(
   name: ScriptName,
   keys: readonly string[],
   args: readonly Arg[],
-  options?: { timeout?: number },
+  options?: { timeout?: number; rejectInFlight?: boolean },
 ): Promise<unknown> {
   const tail = [String(keys.length), ...keys, ...args.map(String)]
   try {

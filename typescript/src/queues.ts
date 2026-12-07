@@ -14,6 +14,7 @@ export interface ClientOptions extends ConnectOptions {
 
 const offlineQueue = 10_000 // commands held while reconnecting; more reject
 const closeBound = 3_000
+const connectBound = 10_000
 
 /**
  * Redis storage of one server and namespace (Go redisq.New). Owns one
@@ -53,9 +54,23 @@ export class RedisQueues {
       const client = target.client
       const sub = client.duplicate()
       sub.on("error", report)
-      await sub.connect()
+      let bound: ReturnType<typeof setTimeout> | undefined
+      try {
+        // the duplicate keeps the owner's reconnect strategy: bound its first connect
+        await Promise.race([
+          sub.connect(),
+          new Promise((_, reject) => {
+            bound = setTimeout(() => reject(new Error("redisq: subscriber connect timed out")), connectBound)
+          }),
+        ])
+      } catch (error) {
+        sub.destroy()
+        throw error
+      } finally {
+        clearTimeout(bound)
+      }
       const o = client.options ?? {}
-      const addr = o.url ? urlAddr(o.url) : socketAddr(o.socket as { host?: string; port?: number } | undefined)
+      const addr = o.url ? urlAddr(o.url) : socketAddr(o.socket as { host?: string; port?: number; path?: string } | undefined)
       return new RedisQueues(client, sub, false, ns, addr.addr, o.database ?? addr.db)
     }
 
@@ -93,6 +108,7 @@ export class RedisQueues {
     this.queues.add(q)
     try {
       await q.open()
+      if (this.closing) throw new Error("redisq: closed")
     } catch (error) {
       await q.close().catch(() => {})
       throw error
@@ -165,6 +181,7 @@ function urlAddr(url: string): { addr: string; db: number } {
   return { addr: `${u.hostname || "localhost"}:${u.port || "6379"}`, db: Number.isInteger(db) ? db : 0 }
 }
 
-function socketAddr(s: { host?: string; port?: number } | undefined): { addr: string; db: number } {
-  return { addr: `${s?.host ?? "localhost"}:${s?.port ?? 6379}`, db: 0 }
+/** Go Options.Addr: the socket path for a unix socket, else host:port. */
+function socketAddr(s: { host?: string; port?: number; path?: string } | undefined): { addr: string; db: number } {
+  return { addr: s?.path ?? `${s?.host ?? "localhost"}:${s?.port ?? 6379}`, db: 0 }
 }

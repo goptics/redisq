@@ -6,12 +6,18 @@ on:
     paths:
       - "typescript/**"
       - "internal/tsinterop/**"
+      - "*.go"
+      - "go.mod"
+      - "go.sum"
       - ".github/workflows/typescript-ci.yml"
   pull_request:
     branches: [main]
     paths:
       - "typescript/**"
       - "internal/tsinterop/**"
+      - "*.go"
+      - "go.mod"
+      - "go.sum"
       - ".github/workflows/typescript-ci.yml"
 
 jobs:
@@ -36,7 +42,7 @@ jobs:
       - uses: actions/checkout@v4
 
       # @goptics/varmq is not on npm yet: build it from source.
-      # ref changes to main (or a tag) once goptics/varmq#213 merges.
+      # TODO: once goptics/varmq#213 merges, pin ref to a merged SHA or tag (branch ref is mutable).
       - name: Checkout varmq
         uses: actions/checkout@v4
         with:

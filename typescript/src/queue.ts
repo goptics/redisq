@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto"
+import { ClientClosedError } from "@redis/client"
 import type { IDistributedPriorityQueue, IDistributedQueue, PendingItem } from "@goptics/varmq"
 import { report, run, type Arg, type Client } from "./script.ts"
 
@@ -211,10 +212,12 @@ export class RedisQueue implements IDistributedQueue {
       throw error
     }
     if (typeof reply !== "string") {
-      if (reply === 0) this.paused = true // pausedOne
+      // 0: paused (pausedOne); nil: empty, so not paused (the script joined :idle)
+      this.paused = reply === 0
       this.idle = !this.paused
       return null
     }
+    this.paused = false
     this.idle = false
     this.beating = this.hbt > 0
     this.claims.add(ackId)
@@ -259,6 +262,7 @@ export class RedisQueue implements IDistributedQueue {
         this.idle = false
         return { items: [], remaining: 0 }
       }
+      this.paused = false // the pause gate let it through
       popped = reply[1] as string[]
       remaining = reply[0] as number
       // nothing handed out with items left: drop budget ran out; pop again while the queue shrinks
@@ -472,22 +476,28 @@ export class RedisQueue implements IDistributedQueue {
   private async shut(): Promise<void> {
     this.closed = true
     this.consumer = false
-    this.host.forget(this)
     const c = this.host.client
+    // Go release: 3 s, reply wait included (node-redis rejectInFlight)
+    const bound = { timeout: releaseTimeout, rejectInFlight: true }
     try {
-      // ponytail: 3 s as Go's release, but node-redis `timeout` bounds only the wait to send
-      // (offline queue); a stalled server is bounded by RedisQueues.close
-      await c.sendCommand(["SREM", this.k("idle"), this.ackPrefix], { timeout: releaseTimeout })
+      // Go leave(): best effort; a failure must not skip the release
+      await c.sendCommand(["SREM", this.k("idle"), this.ackPrefix], bound).catch(report)
       if (this.ackSeq > 0n) {
         const script = this.kind === "prio" ? "zsetRelease" : "listRelease"
         const keys = [...this.requeueKeys(), this.k("heartbeats"), this.k("presence")]
-        const n = (await run(c, script, keys, [this.ackPrefix], { timeout: releaseTimeout })) as number
-        if (n > 0) await this.wake(n)
+        try {
+          const n = (await run(c, script, keys, [this.ackPrefix], bound)) as number
+          if (n > 0) await run(c, "wakeIdle", [this.k("idle")], [this.wakePrefix, n], bound).catch(report) // Go logs it
+        } catch (error) {
+          // client already closed: the heartbeat runs out instead (Go: ErrClosed returns nil)
+          if (!(error instanceof ClientClosedError)) throw error
+        }
       }
     } finally {
       this.listeners.length = 0
       this.claims.clear()
       await this.host.sub.UNSUBSCRIBE(this.wakeChannel).catch(() => {}) // subscriber already gone: nothing to drop
+      this.host.forget(this) // last: RedisQueues.close waits for this close
     }
   }
 }

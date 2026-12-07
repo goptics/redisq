@@ -178,6 +178,47 @@ describe("redisq adapter", () => {
     }
   })
 
+  test("close while queue() is pending leaves no timer", async () => {
+    const qs = await RedisQueues.connect(url, { namespace: ns() })
+    const pending = qs.queue("late")
+    const closing = qs.close()
+    await assert.rejects(pending)
+    await closing
+    assert.equal((qs as unknown as { timer: unknown }).timer, null)
+  })
+
+  test("qs.close waits for a queue close already in flight", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n })
+    const peer = await RedisQueues.connect(url, { namespace: n })
+    try {
+      const q = await qs.queue("race")
+      await q.enqueue(serializeJob("a", 1), "")
+      assert.ok(await q.dequeue())
+      await Promise.all([q.close(), qs.close()])
+      assert.equal(await (await peer.queue("race")).len(), 1, "handed back")
+    } finally {
+      await peer.close()
+    }
+  })
+
+  test("a failed idle-set leave does not skip the release", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n })
+    const peer = await RedisQueues.connect(url, { namespace: n })
+    try {
+      const q = await qs.queue("srem")
+      await q.enqueue(serializeJob("a", 1), "")
+      assert.ok(await q.dequeue())
+      await raw.sendCommand(["SET", q.queueId() + ":idle", "not a set"]) // SREM and the wake fail WRONGTYPE
+      await q.close()
+      assert.equal(await raw.sendCommand(["LLEN", q.queueId()]), 1, "handed back")
+    } finally {
+      await qs.close()
+      await peer.close()
+    }
+  })
+
   test("close is bounded when Redis stalls", async () => {
     const qs = await RedisQueues.connect(url, { namespace: ns() })
     const q = await qs.queue("stall")
