@@ -4,7 +4,9 @@
 // golden bytes. Drives internal/tsinterop with `go run`.
 import { after, describe, test } from "node:test"
 import { strict as assert } from "node:assert"
-import { execFile, spawn } from "node:child_process"
+import { execFile, execFileSync, spawn } from "node:child_process"
+import { existsSync, readFileSync } from "node:fs"
+import { resolve } from "node:path"
 import { createInterface } from "node:readline"
 import { fileURLToPath } from "node:url"
 import { createClient } from "@redis/client"
@@ -465,4 +467,24 @@ describe("Go interop", { timeout: 300_000 }, () => {
   test.skip("E xfail: Go struct data hashes in field declaration order, TS sorts keys", () => {})
   test.skip("E xfail: -0 (Go writes -0, JSON.stringify writes 0)", () => {})
   test.skip("E xfail: integers past 2^53 (a JS number rounds them)", () => {})
+})
+
+// Spec drift (design 6.6): spec/ is varmq's spec/redis-storage.md at the
+// commit spec/version.json pins. Needs a varmq checkout holding that commit:
+// VARMQ_DIR, else <repo>/.varmq; skipped without one.
+describe("vendored spec", () => {
+  const spec = fileURLToPath(new URL("../../spec/", import.meta.url))
+  const { varmq_commit: commit } = JSON.parse(readFileSync(spec + "version.json", "utf8")) as { varmq_commit: string }
+  const dir = resolve(root, process.env.VARMQ_DIR ?? ".varmq")
+  const git = (...args: string[]) => execFileSync("git", ["-C", dir, ...args], { stdio: ["ignore", "pipe", "ignore"], maxBuffer: 1 << 26 })
+  let has = false
+  try {
+    has = existsSync(dir) && git("cat-file", "-t", commit).toString().trim() === "commit"
+  } catch {
+    // not a git checkout, or commit absent (shallow clone, unpushed)
+  }
+
+  test("spec/redis-storage.md equals varmq's at the pinned commit", { skip: has ? false : `no varmq checkout with ${commit} (VARMQ_DIR)` }, () => {
+    assert.ok(git("show", `${commit}:spec/redis-storage.md`).equals(readFileSync(spec + "redis-storage.md")), "vendored spec drifted: re-copy it")
+  })
 })

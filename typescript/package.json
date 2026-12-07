@@ -18,7 +18,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "spec"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",

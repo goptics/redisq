@@ -59,6 +59,7 @@ jobs:
           repository: goptics/varmq
           ref: feat/ts-adapter-contract
           path: .varmq
+          fetch-depth: 0 # spec drift test reads the commit spec/version.json pins; skips if absent
           persist-credentials: false
 
       - name: Set up Node.js
