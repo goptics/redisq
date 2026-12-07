@@ -31,7 +31,10 @@ const pruneAfter = 300_000 // Go pruneAfterMS (spec 8.3)
 
 interface Route {
   fns: Set<Listener>
-  ready: Promise<void>
+  ready: Promise<void> // the channel's last SUBSCRIBE
+  // off: not subscribed (new, or its SUBSCRIBE failed: node-redis then keeps
+  // no record to resubscribe); resubscribe retries it each second
+  state: "off" | "pending" | "on"
 }
 
 /**
@@ -59,6 +62,7 @@ export class RedisQueues implements InstanceRegistry {
     this.sub = sub
     this.own = own
     this.report = report
+    sub.on("ready", () => this.resubscribe())
     this.prefix = namespace === "" ? "redisq:" : `redisq:${namespace}:`
     this.scope = `redisq:${addr}/${db}/${this.prefix}`
     this.host = {
@@ -184,6 +188,7 @@ export class RedisQueues implements InstanceRegistry {
       throw error
     }
     this.timer ??= setInterval(() => {
+      this.resubscribe()
       for (const q of this.queues) {
         q.tick().catch(this.report)
         q.nudge().catch(this.report)
@@ -199,35 +204,60 @@ export class RedisQueues implements InstanceRegistry {
    * every channel is subscribed.
    */
   private listen(channels: readonly string[], fn: Listener): Promise<void> {
-    const fresh: string[] = []
+    const routes: Route[] = []
+    const off: string[] = []
     for (const ch of channels) {
       let r = this.routes.get(ch)
-      if (!r) {
-        r = { fns: new Set(), ready: Promise.resolve() }
-        this.routes.set(ch, r)
-        fresh.push(ch)
-      }
+      if (!r) this.routes.set(ch, (r = { fns: new Set(), ready: Promise.resolve(), state: "off" }))
       r.fns.add(fn)
+      routes.push(r)
+      if (r.state === "off") off.push(ch) // new, or failed before: try now
     }
-    if (fresh.length > 0) {
-      const ready = this.sub.SUBSCRIBE(fresh, this.dispatch)
-      for (const ch of fresh) this.routes.get(ch)!.ready = ready
-      ready.catch(() => {
-        // not subscribed: the next listen of the channel tries again
-        for (const ch of fresh) if (this.routes.get(ch)?.ready === ready) this.routes.delete(ch)
-      })
-    }
-    return Promise.all(channels.map((ch) => this.routes.get(ch)?.ready)).then(() => {})
+    if (off.length > 0) this.subscribe(off)
+    return Promise.all(routes.map((r) => r.ready)).then(() => {})
   }
 
-  /** Stops routing channels to fn; UNSUBSCRIBEs a channel left with no listener. */
+  /**
+   * SUBSCRIBEs channels (routes off). One that fails stays routed and off:
+   * resubscribe tries again (Go: go-redis keeps a failed channel and
+   * resubscribes it). Rejections are the listen callers' to report.
+   */
+  private subscribe(channels: string[]): Promise<void> {
+    const ready = this.sub.SUBSCRIBE(channels, this.dispatch)
+    for (const ch of channels) {
+      const r = this.routes.get(ch)!
+      r.state = "pending"
+      r.ready = ready
+    }
+    const settle = (state: Route["state"]) => () => {
+      for (const ch of channels) {
+        const r = this.routes.get(ch)
+        if (r?.ready === ready) r.state = state
+      }
+    }
+    ready.then(settle("on"), settle("off"))
+    return ready
+  }
+
+  /** Retries the SUBSCRIBE of every route off: each second and on each subscriber (re)connect. */
+  private resubscribe(): void {
+    if (this.closing) return
+    const off = [...this.routes].filter(([, r]) => r.state === "off").map(([ch]) => ch)
+    if (off.length > 0) this.subscribe(off).catch(this.report)
+  }
+
+  /**
+   * Stops routing channels to fn; UNSUBSCRIBEs a channel left with no
+   * listener, unless never subscribed. One still pending goes too: the
+   * UNSUBSCRIBE follows its SUBSCRIBE on the one connection.
+   */
   private unlisten(channels: readonly string[], fn: Listener): Promise<void> {
     const gone: string[] = []
     for (const ch of channels) {
       const r = this.routes.get(ch)
       if (!r?.fns.delete(fn) || r.fns.size > 0) continue
       this.routes.delete(ch)
-      gone.push(ch)
+      if (r.state !== "off") gone.push(ch)
     }
     return gone.length > 0 ? this.sub.UNSUBSCRIBE(gone, this.dispatch) : Promise.resolve()
   }

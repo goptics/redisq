@@ -213,6 +213,52 @@ describe("redisq adapter", () => {
     }
   })
 
+  test("a failed SUBSCRIBE stays routed and is retried; the watch gets its outcome", async () => {
+    const errors: Error[] = []
+    const qs = await RedisQueues.connect(url, { namespace: ns(), onError: (e) => errors.push(e) })
+    try {
+      const q = await qs.queue("subfail") // no completed records: only the message can carry the outcome
+      const sub = (qs as unknown as { sub: Client }).sub
+      const subscribe = sub.SUBSCRIBE.bind(sub) as (...a: unknown[]) => Promise<void>
+      let failed = false
+      sub.SUBSCRIBE = ((...a: unknown[]) => {
+        if (!failed && (a[0] as string[]).some((ch) => ch.includes(":done:"))) {
+          failed = true
+          return Promise.reject(new Error("Socket closed unexpectedly (simulated)"))
+        }
+        return subscribe(...a)
+      }) as typeof sub.SUBSCRIBE
+      const got = outcome(q, "s1")
+      await until(async () => ((await numsub(q.queueId() + ":done:s1")) === 1 ? true : null), 5_000)
+      assert.ok(failed && errors.some((e) => /simulated/.test(e.message)))
+      assert.equal(await q.enqueue(serializeJob("s1", 1), "s1"), true)
+      assert.equal(await q.acknowledge((await q.dequeue())!.ackId), true)
+      assert.equal((await got).state, "completed")
+    } finally {
+      await qs.close()
+    }
+  })
+
+  test("the subscriber resubscribes after CLIENT KILL TYPE pubsub", async () => {
+    const qs = await RedisQueues.connect(url, { namespace: ns(), onError: () => {} })
+    try {
+      const q = await qs.queue("kill")
+      const got = outcome(q, "k1")
+      const channels = [q.queueId() + ":done:k1", q.queueId() + ":control", (q as unknown as { wakeChannel: string }).wakeChannel]
+      const all = async () => ((await Promise.all(channels.map(numsub))).every((n) => n === 1) ? true : null)
+      await until(all)
+      let reconnects = 0
+      ;(qs as unknown as { sub: Client }).sub.on("ready", () => reconnects++)
+      assert.ok(((await raw.sendCommand(["CLIENT", "KILL", "TYPE", "pubsub"])) as number) >= 1)
+      await until(async () => (reconnects > 0 ? all() : null), 5_000)
+      assert.equal(await q.enqueue(serializeJob("k1", 1), "k1"), true)
+      assert.equal(await q.acknowledge((await q.dequeue())!.ackId), true)
+      assert.equal((await got).state, "completed")
+    } finally {
+      await qs.close()
+    }
+  })
+
   test("enqueue with an id stores once across two RedisQueues", async () => {
     const n = ns()
     const a = await RedisQueues.connect(url, { namespace: n })
