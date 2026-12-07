@@ -1,0 +1,59 @@
+{
+  "name": "@goptics/redisq",
+  "version": "0.1.0",
+  "description": "Redis storage for @goptics/varmq: FIFO and priority queues shared across processes, Node and Bun, wire-compatible with Go redisq.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/goptics/redisq.git",
+    "directory": "typescript"
+  },
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "test:node": "npm run build && tsc -p tsconfig.test.json && node tests/with-redis.mjs node --test --test-concurrency=1 \".test-build/tests/**/*.test.js\"",
+    "test:bun": "npm run build && tsc -p tsconfig.test.json && node tests/with-redis.mjs bun test --timeout 120000 --cwd .test-build",
+    "test": "npm run test:node && npm run test:bun"
+  },
+  "dependencies": {
+    "@redis/client": "^6.4.0"
+  },
+  "peerDependencies": {
+    "@goptics/varmq": "^0.1.0"
+  },
+  "devDependencies": {
+    "@goptics/varmq": "file:../.varmq/typescript",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.0"
+  },
+  "engines": {
+    "node": ">=22.0.0",
+    "bun": ">=1.1.0"
+  },
+  "keywords": [
+    "redis",
+    "queue",
+    "varmq",
+    "job-queue",
+    "worker",
+    "distributed",
+    "typescript",
+    "bun",
+    "nodejs"
+  ],
+  "author": "Fahim Faisaal"
+}
