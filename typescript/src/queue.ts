@@ -21,6 +21,7 @@ import type {
 import { recordJob, rowJob } from "./inspect.ts"
 import { Outcomes } from "./outcome.ts"
 import { multi, run, type Arg, type Client, type Report } from "./script.ts"
+import { storeOf, targetKeys, targetsEach, untrack } from "./workflow.ts"
 
 /**
  * Per-queue options, all times in ms. Defaults are Go redisq's (queue.go
@@ -198,6 +199,16 @@ export class RedisQueue
   /** Workflow scope: redisq:<addr>/<db>/redisq:[ns:], same string as Go ScopeID. */
   scopeId(): string {
     return this.host.scope
+  }
+
+  /** @internal "fifo" or "prio": the kind t:<task> names. */
+  kindOf(): Kind {
+    return this.kind
+  }
+
+  /** @internal the record retention a finish of a completed (done) or failed job uses. */
+  retention(done: boolean): Retention {
+    return done ? this.keepCompleted : this.keepFailed
   }
 
   // ---- enqueue (Go Enqueue, EnqueueOnce; pushbatch.go, priority.go)
@@ -478,6 +489,7 @@ export class RedisQueue
       this.observe(g, r[2] === 1)
       if (r[0]! > 0) await this.wake(r[0]!)
       if (++this.ticks % 60 === 0) {
+        void storeOf(this.host.scope)?.trimIndex() // gated to one per store per 50 s; reports its own errors
         // ponytail: a minute is fine against hour-long ages (Go same)
         await run(this.host.client, "trim", [this.k("jobs"), this.k("completed"), this.k("failed")], [
           this.keepCompleted.most, this.keepCompleted.age, this.keepFailed.most, this.keepFailed.age,
@@ -756,33 +768,15 @@ export class RedisQueue
       await c.sendCommand(["DEL", ...del])
       return
     }
-    // ponytail: no workflow store in phase 1: Go's default retention
-    const ret = wfRetention
+    const ret = storeOf(this.host.scope)?.retention ?? wfRetention // no store in this process: Go's default
     let ids: string[] = []
     // push targets per workflow ID, kept across tries: t: never changes
     const known = new Map<string, Array<[string, string]>>()
     for (let i = 0; i < wfTries + 1; i++) {
       const fresh = ids.filter((id) => (known.get(id)?.length ?? 0) === 0)
-      const each = await Promise.all(fresh.map((id) => run(c, "wfTargets", [wfPrefix + "wf:" + id], []) as Promise<string[]>))
-      fresh.forEach((id, j) => {
-        const r = each[j]!
-        const ts: Array<[string, string]> = []
-        for (let x = 0; x + 1 < r.length; x += 2) ts.push([r[x]!, r[x + 1]!])
-        known.set(id, ts)
-      })
-      // mergeTargets + targetKeys
-      const seen = new Set<string>()
-      const qkeys: string[] = []
-      let kinds = ""
-      for (const id of ids) {
-        for (const [b, kind] of known.get(id) ?? []) {
-          if (seen.has(b)) continue
-          seen.add(b)
-          qkeys.push(b, b + ":stats", b + ":idle")
-          if (kind === "prio") qkeys.push(b + ":seq")
-          kinds += kind[0]
-        }
-      }
+      const each = await targetsEach(c, fresh.map((id) => wfPrefix + "wf:" + id))
+      fresh.forEach((id, j) => known.set(id, each[j]!))
+      const { keys: qkeys, kinds } = targetKeys(ids.map((id) => known.get(id) ?? []))
       const keys = [...del, ...ids.map((id) => wfPrefix + "wf:" + id), wfPrefix + "wf:index:states", ...qkeys, this.k("purge:" + randText())]
       // a purge scans every item in one script: long timeout, as Go's 5 min
       // ponytail: node-redis `timeout` bounds the wait to send only; an in-flight reply waits for the socket
@@ -807,6 +801,7 @@ export class RedisQueue
 
   private async shut(): Promise<void> {
     this.closed = true
+    untrack(this)
     this.consumer = false
     const c = this.host.client
     // Go release: 3 s, reply wait included (node-redis rejectInFlight)

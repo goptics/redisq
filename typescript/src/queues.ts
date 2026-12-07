@@ -3,6 +3,7 @@ import { decodeInstanceRecord, encodeInstanceRecord, reportInstances } from "@go
 import type { InstanceRecord, InstanceRegistry } from "@goptics/varmq"
 import { RedisPriorityQueue, RedisQueue, type Kind, type Listener, type QueueHost, type QueueOptions } from "./queue.ts"
 import { multi, run, type Client, type Report } from "./script.ts"
+import { RedisWorkflowStore, fields, scored, track, type WorkflowStoreOptions } from "./workflow.ts"
 
 export interface ConnectOptions {
   /** Scopes every key and channel: redisq:<ns>:fifo:{key}. Go WithNamespace. No '{' or '}'. */
@@ -51,6 +52,7 @@ export class RedisQueues implements InstanceRegistry {
   private timer: ReturnType<typeof setInterval> | null = null
   private closing: Promise<void> | null = null
   private reports: { stop: AbortController; done: Promise<void> } | null = null
+  private wfStore: RedisWorkflowStore | null = null
 
   private constructor(client: Client, sub: Client, own: boolean, namespace: string, addr: string, db: number, report: Report) {
     this.client = client
@@ -139,6 +141,20 @@ export class RedisQueues implements InstanceRegistry {
     return this.open(new RedisPriorityQueue(this.host, this.key("prio", name), "prio", options))
   }
 
+  /**
+   * The workflow store of this Redis, database and namespace (Go
+   * NewWorkflowStore), registered by scope so workers find it. One per scope
+   * per process: another rejects with ScopeRegisteredError. Uses this
+   * connection; close unregisters it.
+   */
+  async workflowStore(options?: WorkflowStoreOptions): Promise<RedisWorkflowStore> {
+    if (this.closing) throw new Error("redisq: closed")
+    const s = new RedisWorkflowStore(this.client, this.scope, this.prefix, this.report, options)
+    s.register()
+    this.wfStore = s
+    return s
+  }
+
   private key(kind: Kind, name: string): string {
     if (name === "" || /[{}]/.test(name)) throw new Error(`redisq: queue key ${JSON.stringify(name)} must be non-empty and free of '{' and '}'`)
     if (this.closing) throw new Error("redisq: closed")
@@ -150,6 +166,7 @@ export class RedisQueues implements InstanceRegistry {
     try {
       await q.open()
       if (this.closing) throw new Error("redisq: closed")
+      track(q)
     } catch (error) {
       await q.close().catch(() => {})
       throw error
@@ -269,6 +286,7 @@ export class RedisQueues implements InstanceRegistry {
   }
 
   private async shut(): Promise<void> {
+    this.wfStore?.close()
     if (this.timer) clearInterval(this.timer)
     this.timer = null
     const conns = this.own ? [this.sub, this.client] : [this.sub]
@@ -311,24 +329,6 @@ function ownClient(url: string, report: Report): Client {
     up = true
   })
   return c
-}
-
-/** ZRANGE WITHSCORES reply as [member, score]: RESP3 pairs or RESP2 flat. */
-function scored(reply: unknown): Array<[string, number]> {
-  const a = reply as unknown[]
-  if (Array.isArray(a[0])) return (a as Array<[unknown, unknown]>).map(([m, s]) => [String(m), Number(s)])
-  const out: Array<[string, number]> = []
-  for (let i = 0; i + 1 < a.length; i += 2) out.push([String(a[i]), Number(a[i + 1])])
-  return out
-}
-
-/** HGETALL reply as a Map: RESP3 map (object or Map) or RESP2 flat array. */
-function fields(reply: unknown): Map<string, string> {
-  if (reply instanceof Map) return new Map([...reply].map(([k, v]) => [String(k), String(v)]))
-  if (!Array.isArray(reply)) return new Map(Object.entries(reply as object).map(([k, v]) => [k, String(v)]))
-  const out = new Map<string, string>()
-  for (let i = 0; i + 1 < reply.length; i += 2) out.set(String(reply[i]), String(reply[i + 1]))
-  return out
 }
 
 /** Go redis.ParseURL Addr and DB: host:port (defaults localhost:6379), db from the path. */
