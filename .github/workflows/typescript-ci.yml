@@ -1,0 +1,85 @@
+name: TypeScript CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "typescript/**"
+      - "internal/tsinterop/**"
+      - ".github/workflows/typescript-ci.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "typescript/**"
+      - "internal/tsinterop/**"
+      - ".github/workflows/typescript-ci.yml"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      redis:
+        image: redis:7.4
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+
+    env:
+      REDIS_URL: redis://localhost:6379
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # @goptics/varmq is not on npm yet: build it from source.
+      # ref changes to main (or a tag) once goptics/varmq#213 merges.
+      - name: Checkout varmq
+        uses: actions/checkout@v4
+        with:
+          repository: goptics/varmq
+          ref: feat/ts-adapter-contract
+          path: .varmq
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # scripts.gen.ts must match the Go scripts (TestDumpScripts diff guard)
+      - name: Scripts in sync with Go
+        run: go test -run TestDumpScripts -count=1 .
+
+      - name: Build varmq TypeScript
+        working-directory: .varmq/typescript
+        run: |
+          bun install --frozen-lockfile
+          npm run build
+
+      - name: Install dependencies
+        working-directory: typescript
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        working-directory: typescript
+        run: npm run typecheck
+
+      - name: Run Node.js tests
+        working-directory: typescript
+        run: npm run test:node
+
+      - name: Run Bun tests
+        working-directory: typescript
+        run: npm run test:bun
