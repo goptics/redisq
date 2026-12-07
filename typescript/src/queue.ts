@@ -18,6 +18,7 @@ import type {
   QueueStats,
   ResultAcknowledgeable,
 } from "@goptics/varmq"
+import { Group } from "./group.ts"
 import { recordJob, rowJob } from "./inspect.ts"
 import { Outcomes } from "./outcome.ts"
 import { multi, run, type Arg, type Client, type Report } from "./script.ts"
@@ -91,6 +92,18 @@ interface Reservation {
   want: number
 }
 
+type FinishState = "completed" | "failed" | "cancelled"
+
+/** One finish waiting for a settle call (Go finishReq). */
+interface Finish {
+  ackId: string
+  state: FinishState
+  reason: string
+  result: string
+}
+
+const bytes = (s: string) => Buffer.byteLength(s)
+
 const ms = (n: number) => Math.max(0, Math.floor(n))
 
 /**
@@ -142,6 +155,10 @@ export class RedisQueue
   private pauseKicked = false
   private readonly pauseHooks = new Set<(paused: boolean) => void>()
   private readonly cancelHooks = new Set<(jobId: string) => void>()
+  // group commits (Go pushes, oncePushes, finishes; group.ts)
+  private readonly pushes = new Group<string>((items) => this.pushBatch(items))
+  private readonly oncePushes = new Group<[id: string, data: string]>((items) => this.pushOnceBatch(items))
+  private readonly finishes = new Group<Finish>((batch) => this.settle(batch))
   private beating = false
   private ticking = false
   private ticks = 0
@@ -218,18 +235,31 @@ export class RedisQueue
    * a repeat within the dedupe window stores nothing and still resolves true
    * (the script reply can't tell a repeat from a push that woke no one).
    * false: closed, or JSON Redis Lua can't decode (Go luaDecodable).
+   * Overlapping calls of one object go as one script call (group commit);
+   * a Redis error rejects every call of it.
    */
-  async enqueue(payload: string, id: string): Promise<boolean> {
-    if (this.closed || !luaDecodable(payload)) return false
-    const c = this.host.client
-    if (id === "") {
-      // ponytail: one item per call; Go group-commits overlapping pushes (phase 4)
-      await run(c, "listPushWakeN", [this.base, this.k("idle"), this.k("stats")], [0, this.wakePrefix, payload])
-    } else {
-      const keys = [this.base, this.k("idle"), this.k("stats"), this.k("cancelled"), this.k("jobs"), this.k("completed"), this.k("failed"), this.k("dedup:" + id)]
-      await run(c, "listPushOnceN", keys, [0, this.wakePrefix, this.window, id, payload])
+  enqueue(payload: string, id: string): Promise<boolean> {
+    if (this.closed || !luaDecodable(payload)) return Promise.resolve(false)
+    if (id === "") return this.pushes.do(payload, bytes(payload))
+    return this.oncePushes.do([id, payload], bytes(payload))
+  }
+
+  /** Go pushBatch: listPushWakeN for items, pushed in order. */
+  private async pushBatch(items: string[]): Promise<boolean[]> {
+    await run(this.host.client, "listPushWakeN", [this.base, this.k("idle"), this.k("stats")], [0, this.wakePrefix, ...items])
+    return items.map(() => true)
+  }
+
+  /** Go pushOnceBatch: listPushOnceN for items, same outcome as one by one in order. */
+  private async pushOnceBatch(items: Array<[string, string]>): Promise<boolean[]> {
+    const keys = [this.base, this.k("idle"), this.k("stats"), this.k("cancelled"), this.k("jobs"), this.k("completed"), this.k("failed")]
+    const args: Arg[] = [0, this.wakePrefix, this.window]
+    for (const [id, data] of items) {
+      keys.push(this.k("dedup:" + id))
+      args.push(id, data)
     }
-    return true
+    await run(this.host.client, "listPushOnceN", keys, args)
+    return items.map(() => true)
   }
 
   // ---- pop (Go dequeueOne, dequeueBatch)
@@ -360,7 +390,7 @@ export class RedisQueue
     return { items, remaining }
   }
 
-  // ---- settle (Go settleLone: settleOne script)
+  // ---- settle (Go finishbatch.go: settleBatch, settleOne for a lone finish)
 
   /** Settles completed. Already settled, requeued or purged: true, no change (spec 6.3). */
   acknowledge(ackId: string): Promise<boolean> {
@@ -391,9 +421,39 @@ export class RedisQueue
     return this.finish(ackId, "cancelled", reason, "")
   }
 
-  private async finish(ackId: string, state: "completed" | "failed" | "cancelled", reason: string, result: string): Promise<boolean> {
+  /**
+   * Go finish: overlapping finishes of one object go as one settleBatch call
+   * (group commit); a Redis error rejects every finish of it.
+   */
+  private async finish(ackId: string, state: FinishState, reason: string, result: string): Promise<boolean> {
     if (this.closed) return false
-    const done = state === "completed"
+    if (!(await this.finishes.do({ ackId, state, reason, result }, bytes(reason) + bytes(result)))) return false // -1: result not JSON
+    this.claims.delete(ackId)
+    return true
+  }
+
+  // ponytail: item hint "" everywhere (Lua decodes the item, cjson); Go passes
+  // the envelope id it read at pop (itemHint), same records. Ceiling: one
+  // cjson decode per finish on Redis, the JS side would parse each item twice.
+
+  /** Go settle: settleBatch for batch, settleOne for a lone finish. Ok per finish: script code >= 0. */
+  private async settle(batch: Finish[]): Promise<boolean[]> {
+    if (batch.length === 1) return [await this.settleLone(batch[0]!)]
+    const kc = this.keepCompleted
+    const kf = this.keepFailed
+    const args: Arg[] = [kc.most, kc.age, kf.most, kf.age, this.k("done:")]
+    for (const f of batch) args.push(f.ackId, f.state, f.reason, f.result, "")
+    const keys = [
+      this.k("nacked"), this.k("timeouts"), this.k("started"), this.k("attempts"), this.k("stats"),
+      this.k("jobs"), this.k("completed"), this.k("failed"), this.k("prio"), this.k("cancelled"),
+    ]
+    const res = (await run(this.host.client, "settleBatch", keys, args)) as number[]
+    return batch.map((_, i) => (res[i] ?? -1) >= 0)
+  }
+
+  /** Go settleLone: settleOne, the trickle path. */
+  private async settleLone(f: Finish): Promise<boolean> {
+    const done = f.state === "completed"
     // a cancelled job is indexed, kept and counted as failed
     const keep = done ? this.keepCompleted : this.keepFailed
     const [mine, other] = done ? ["completed", "failed"] : ["failed", "completed"]
@@ -402,11 +462,8 @@ export class RedisQueue
       this.k("jobs"), this.k(mine!), this.k(other!), this.k("cancelled"),
     ]
     if (this.kind === "prio") keys.push(this.k("prio"))
-    // ponytail: hint "" (Lua decodes the item); Go passes the envelope id it read (itemHint), same outcome
-    const res = (await run(this.host.client, "settleOne", keys, [ackId, state, reason, result, "", keep.most, keep.age, this.k("done:")])) as number
-    if (res < 0) return false // -1: result not JSON
-    this.claims.delete(ackId)
-    return true
+    const res = (await run(this.host.client, "settleOne", keys, [f.ackId, f.state, f.reason, f.result, "", keep.most, keep.age, this.k("done:")])) as number
+    return res >= 0
   }
 
   // ---- len, wakes (Go notification.go)

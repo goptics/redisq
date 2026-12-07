@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { after, describe, test } from "node:test"
 import { strict as assert } from "node:assert"
 import { createClient } from "@redis/client"
@@ -29,6 +30,7 @@ import { persistentContract } from "@goptics/varmq/testing"
 import { RedisQueues, type RedisQueue } from "../src/index.ts"
 import { run, type Client } from "../src/script.ts"
 import { randText } from "../src/queue.ts"
+import { scripts } from "../src/scripts.gen.ts"
 
 const url = process.env.REDIS_URL
 if (!url) throw new Error("REDIS_URL not set: run through npm test (tests/with-redis.mjs)")
@@ -1007,4 +1009,211 @@ describe("redisq workflow store", () => {
       await qs.close()
     }
   })
+})
+
+describe("redisq group commit", () => {
+  const job = (i: number) => `{"id":"","status":"Created","data":${i},"enqueued_at":1765101600000}`
+  const shaName = new Map(Object.entries(scripts).map(([name, text]) => [createHash("sha1").update(text).digest("hex"), name]))
+
+  /** RedisQueues on a client that logs each script call (name, item count) and fails the next call of a script in `fail`. */
+  async function spied(n: string) {
+    for (const text of Object.values(scripts)) await raw.sendCommand(["SCRIPT", "LOAD", text]) // EVALSHA only, no NOSCRIPT retries
+    const client: Client = createClient({ url })
+    client.on("error", () => {})
+    await client.connect()
+    const calls: Array<[string, number]> = []
+    const fail = new Set<string>()
+    const send = client.sendCommand.bind(client)
+    client.sendCommand = ((args: string[], opts?: unknown) => {
+      if (args[0] === "EVALSHA") {
+        const name = shaName.get(args[1]!)!
+        // [fixed ARGV, ARGV per item] of the batch scripts; any other call is one item
+        const [fixed, per] = ({ settleBatch: [5, 5], listPushOnceN: [3, 2], listPushWakeN: [2, 1] } as Record<string, [number, number]>)[name] ?? [0, 0]
+        calls.push([name, per === 0 ? 1 : (args.length - 3 - Number(args[2]) - fixed) / per])
+        if (fail.delete(name)) return Promise.reject(new Error("ERR injected"))
+      }
+      return send(args as never, opts as never)
+    }) as typeof client.sendCommand
+    const qs = await RedisQueues.connect({ client, namespace: n })
+    const of = (name: string) => calls.filter((c) => c[0] === name).map((c) => c[1])
+    return { qs, calls, of, fail, close: async () => (await qs.close(), await client.close()) }
+  }
+
+  test("257 overlapping pushes and acks: the leader alone, then one call of 256", async () => {
+    const s = await spied(ns())
+    try {
+      const q = await s.qs.queue("g")
+      const pushed = await Promise.all(Array.from({ length: 257 }, (_, i) => q.enqueue(job(i), "")))
+      assert.ok(pushed.every((v) => v))
+      assert.deepEqual(s.of("listPushWakeN"), [1, 256])
+      const items = (await raw.sendCommand(["LRANGE", q.queueId(), "0", "-1"])) as string[]
+      assert.deepEqual(items, Array.from({ length: 257 }, (_, i) => job(i)), "pushed in call order")
+      const { items: popped } = await q.dequeueBatchWithAckIds(1000)
+      assert.equal(popped.length, 257)
+      const acked = await Promise.all(popped.map((it) => q.acknowledge(it.ackId)))
+      assert.ok(acked.every((v) => v))
+      assert.deepEqual(s.of("settleOne"), [1])
+      assert.deepEqual(s.of("settleBatch"), [256])
+      assert.equal(await raw.sendCommand(["HGET", q.queueId() + ":stats", "completed"]), "257")
+      assert.equal(await raw.sendCommand(["HLEN", q.queueId() + ":nacked"]), 0)
+      assert.equal(await q.len(), 0)
+    } finally {
+      await s.close()
+    }
+  })
+
+  test("4 MiB caps one call's bytes", async () => {
+    const s = await spied(ns())
+    try {
+      const q = await s.qs.queue("g")
+      const big = (i: number) => `{"id":"","status":"Created","data":"${String(i).repeat(1 << 20)}","enqueued_at":1}`
+      // leader alone, then 3 + 1: 4 of about 1 MiB pass the cap
+      assert.ok((await Promise.all(Array.from({ length: 5 }, (_, i) => q.enqueue(big(i), "")))).every((v) => v))
+      assert.deepEqual(s.of("listPushWakeN"), [1, 3, 1])
+    } finally {
+      await s.close()
+    }
+  })
+
+  test("mixed results in one settleBatch: not-JSON result false, repeat true, others settle", async () => {
+    const s = await spied(ns())
+    try {
+      const q = await s.qs.queue("g", keep)
+      for (let i = 0; i < 4; i++) assert.ok(await q.enqueue(job(i), ""))
+      const { items } = await q.dequeueBatchWithAckIds(4)
+      const [a, b, c, d] = items.map((it) => it.ackId) as [string, string, string, string]
+      const r = await Promise.all([
+        q.acknowledge(a), // leader: settleOne
+        q.acknowledgeResult(b, '"\\ud800"'), // JSON to JS, not to cjson: -1
+        q.reject(c, "boom"),
+        q.acknowledgeCancelled(d, "stop"),
+        q.acknowledge(a), // already settled: 0, true (spec 6.3)
+      ])
+      assert.deepEqual(r, [true, false, true, true, true])
+      assert.deepEqual(s.of("settleBatch"), [4])
+      const base = q.queueId()
+      assert.equal(await raw.sendCommand(["HEXISTS", base + ":nacked", b]), 1, "a refused finish changes nothing")
+      assert.equal(await raw.sendCommand(["HLEN", base + ":nacked"]), 1)
+      assert.deepEqual(await raw.sendCommand(["HMGET", base + ":stats", "completed", "failed"]), ["1", "2"])
+      assert.equal(await q.len(), 1, "b still claimed")
+      assert.equal(await q.acknowledgeResult(b, `{"ok":1}`), true)
+    } finally {
+      await s.close()
+    }
+  })
+
+  test("a failed call rejects every caller of its batch; the next batch runs", async () => {
+    const s = await spied(ns())
+    try {
+      const q = await s.qs.queue("g")
+      const base = q.queueId()
+      // a Redis error: the list key holds a string (WRONGTYPE)
+      await raw.sendCommand(["SET", base, "x"])
+      const pushes = await Promise.allSettled([1, 2, 3].map((i) => q.enqueue(job(i), "")))
+      assert.ok(pushes.every((p) => p.status === "rejected" && /WRONGTYPE/.test(String(p.reason))), JSON.stringify(pushes))
+      assert.deepEqual(s.of("listPushWakeN"), [1, 2])
+      await raw.sendCommand(["DEL", base])
+
+      for (let i = 0; i < 4; i++) assert.ok(await q.enqueue(job(i), ""))
+      const { items } = await q.dequeueBatchWithAckIds(4)
+      const lead = q.acknowledge(items[0]!.ackId)
+      s.fail.add("settleBatch")
+      const rest = await Promise.allSettled(items.slice(1).map((it) => q.acknowledge(it.ackId)))
+      assert.equal(await lead, true)
+      assert.ok(rest.every((p) => p.status === "rejected" && /injected/.test(String(p.reason))))
+      assert.equal(await raw.sendCommand(["HLEN", base + ":nacked"]), 3, "still in flight")
+      assert.deepEqual(await Promise.all(items.slice(1).map((it) => q.acknowledge(it.ackId))), [true, true, true])
+      assert.equal(await raw.sendCommand(["HGET", base + ":stats", "completed"]), "4")
+    } finally {
+      await s.close()
+    }
+  })
+
+  test("priority pushes are not batched", async () => {
+    const s = await spied(ns())
+    try {
+      const pq = await s.qs.priorityQueue("p")
+      assert.ok((await Promise.all([3, 1, 2].map((p) => pq.enqueueWithPriority(job(p), p, "")))).every((v) => v))
+      assert.equal(s.of("zsetPushWake").length, 3, "one call per push")
+      assert.deepEqual(s.of("listPushWakeN"), [])
+      const { items } = await pq.dequeueBatchWithAckIds(3)
+      assert.deepEqual(items.map((it) => it.payload), [job(1), job(2), job(3)])
+      assert.ok((await Promise.all(items.map((it) => pq.acknowledge(it.ackId)))).every((v) => v))
+      assert.deepEqual(s.of("settleBatch"), [2])
+      assert.equal(await raw.sendCommand(["HLEN", pq.queueId() + ":prio"]), 0)
+    } finally {
+      await s.close()
+    }
+  })
+
+  /** Every key of namespace n, normalised: owner IDs and times out, sets, hashes and zsets sorted. */
+  async function dumpNs(n: string): Promise<string[]> {
+    const norm = (v: string) => v.replace(/[A-Z2-7]{52}/g, "<owner>").replace(/\b1\d{9}(\d{3})?(\.\d+)?\b/g, "<t>")
+    const pairs = (r: unknown): string[] => {
+      // RESP2 flat, RESP3 nested pairs or a map
+      const a = (r instanceof Map ? [...r] : Array.isArray(r) ? r : Object.entries(r as object)).flat() as unknown[]
+      const out: string[] = []
+      for (let i = 0; i < a.length; i += 2) out.push(norm(`${a[i]}=${a[i + 1]}`))
+      return out.sort()
+    }
+    const out: string[] = []
+    for await (const keys of raw.scanIterator({ MATCH: `redisq:${n}:*`, COUNT: 1000 })) {
+      for (const key of keys) {
+        const k = String(key)
+        const type = String(await raw.sendCommand(["TYPE", k]))
+        let v: string[]
+        if (type === "string") v = [norm(String(await raw.sendCommand(["GET", k])))]
+        else if (type === "list") v = ((await raw.sendCommand(["LRANGE", k, "0", "-1"])) as string[]).map(norm)
+        else if (type === "set") v = ((await raw.sendCommand(["SMEMBERS", k])) as string[]).map(norm).sort()
+        else if (type === "hash") v = pairs(await raw.sendCommand(["HGETALL", k]))
+        else v = pairs(await raw.sendCommand(["ZRANGE", k, "0", "-1", "WITHSCORES"]))
+        out.push(`${norm(k.slice(`redisq:${n}:`.length))} ${type} ${JSON.stringify(v)}`)
+      }
+    }
+    return out.sort()
+  }
+
+  for (const kind of ["fifo", "prio"] as const) {
+    test(`${kind}: batched pushes and finishes write the keys one-by-one calls write`, async () => {
+      const ops = async (n: string, batched: boolean) => {
+        const qs = await RedisQueues.connect(url, { namespace: n })
+        try {
+          const q = kind === "prio" ? await qs.priorityQueue("m", keep) : await qs.queue("m", keep)
+          const each = async <T>(fns: Array<() => Promise<T>>): Promise<T[]> => {
+            if (batched) return Promise.all(fns.map((f) => f()))
+            const r: T[] = []
+            for (const f of fns) r.push(await f())
+            return r
+          }
+          const e = (id: string, i: number) => `{"id":"${id}","status":"Created","data":${i},"enqueued_at":1765101600000}`
+          await each([
+            () => q.enqueue(e("a", 1), "a"),
+            () => q.enqueue(e("", 2), ""),
+            () => q.enqueue(e("b", 3), "b"),
+            () => q.enqueue(e("b", 4), "b"), // dedupe repeat within one call
+            () => q.enqueue(e("c", 5), "c"),
+            () => q.enqueue(e("", 6), ""),
+          ])
+          const { items } = await q.dequeueBatchWithAckIds(10)
+          assert.equal(items.length, 5)
+          const [i1, i2, i3, i4, i5] = items.map((it) => it.ackId) as [string, string, string, string, string]
+          assert.deepEqual(await each([
+            () => q.acknowledge(i1),
+            () => q.acknowledgeResult(i2, `{"r":[1,2]}`),
+            () => q.reject(i3, "bad"),
+            () => q.acknowledgeCancelled(i4, "stop"),
+            () => q.acknowledge(i5),
+            () => q.acknowledge(i1),
+          ]), [true, true, true, true, true, true])
+        } finally {
+          await qs.close()
+        }
+      }
+      const one = ns()
+      const many = ns()
+      await ops(one, false)
+      await ops(many, true)
+      assert.deepEqual(await dumpNs(many), await dumpNs(one))
+    })
+  }
 })
