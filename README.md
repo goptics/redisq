@@ -184,6 +184,30 @@ Use `DequeueWithAckId` for jobs you can't lose. Keep the visibility timeout and 
 - Use job IDs that others cannot guess.
 - Anyone who can push to a workflow task's queue can push a copy of that task.
 
+## TypeScript
+
+[`@goptics/redisq`](typescript/README.md) is the same storage for the [VarMQ TypeScript port](https://github.com/goptics/varmq/tree/main/typescript), on Node 22+ and Bun. It uses the same keys, Lua scripts and ack IDs, so Go and TypeScript processes share one queue: either side produces, either side consumes. Workflows run across both too. Not on npm yet: it waits for `@goptics/varmq`.
+
+```bash
+npm install @goptics/redisq @goptics/varmq
+```
+
+```ts
+import { Worker } from "@goptics/varmq"
+import { RedisQueues } from "@goptics/redisq"
+
+const qs = await RedisQueues.connect("redis://localhost:6379")
+const emails = await qs.queue("emails") // the Go side: qs.NewQueue("emails")
+
+const worker = new Worker<{ to: string }>(async (job) => send(job.data))
+await worker.withQueue(emails).add({ to: "a@example.com" })
+
+await worker.stopAndWait()
+await qs.close()
+```
+
+Needs Redis 7.2+. See [typescript/README.md](typescript/README.md).
+
 ## Docs
 
 - [API reference](https://pkg.go.dev/github.com/goptics/redisq): every method, keys, job records, outcomes, pause and cancel
@@ -202,6 +226,7 @@ REDIS_TAG=6.0 make test      # oldest supported Redis
 make format                  # gofmt
 make diagrams                # regenerate docs/design.md diagrams (Python 3)
 make release VERSION=v1.0.0  # tag and push a signed release
+make release-ts VERSION=typescript/v0.1.0  # check a TypeScript release (no tag, no push)
 ```
 
 ## License
