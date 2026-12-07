@@ -211,14 +211,16 @@ export class RedisQueues implements InstanceRegistry {
    * shortest heartbeat timeout means the event loop stalls near the point
    * where other processes take this one for dead and run its jobs again.
    * Reports once per stall, at most once a minute. Date.now(): a wall-clock
-   * step can warn once falsely; fake timers can drive it.
+   * step can warn once falsely; fake timers can drive it. Queues that send no
+   * heartbeat (producer only) are ignored: nothing of theirs can be taken.
+   * @internal
    */
-  private checkLag(): void {
+  checkLag(): void {
     const now = Date.now()
     const lag = this.lastRun === 0 ? 0 : now - this.lastRun - 1000
     this.lastRun = now
     let hb = Infinity
-    for (const q of this.queues) if (q.hbt > 0) hb = Math.min(hb, q.hbt * 1000)
+    for (const q of this.queues) if (q.beating) hb = Math.min(hb, q.hbt * 1000)
     if (lag <= hb / 2) {
       this.lagging = false
       return

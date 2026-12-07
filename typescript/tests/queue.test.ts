@@ -924,7 +924,9 @@ describe("redisq event-loop lag", () => {
     const errors: Error[] = []
     const qs = await RedisQueues.connect(url, { namespace: ns(), onError: (e) => errors.push(e) })
     try {
-      await qs.queue("lag", { heartbeatTimeout: 5_000 }) // warns past 2.5 s
+      const q = await qs.queue("lag", { heartbeatTimeout: 5_000 }) // warns past 2.5 s
+      await q.enqueue(serializeJob("a", 1), "")
+      await q.dequeue() // beats: this process holds a claim
       await sleep(1_200) // one timer run: the base the next is measured from
       const end = Date.now() + 3_700 // late by at least 3.7 s - 1 s period
       while (Date.now() < end) {
@@ -946,7 +948,9 @@ describe("redisq event-loop lag", () => {
     const qs = await RedisQueues.connect(url, { namespace: ns(), onError: (e) => errors.push(e) })
     mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() })
     try {
-      await qs.queue("lagfake", { heartbeatTimeout: 10_000 }) // timer made here, mocked; warns past 5 s
+      const q = await qs.queue("lagfake", { heartbeatTimeout: 10_000 }) // timer made here, mocked; warns past 5 s
+      await q.enqueue(serializeJob("a", 1), "")
+      await q.dequeue() // beats: this process holds a claim
       const stall = (ms: number) => {
         mock.timers.setTime(Date.now() + ms)
         mock.timers.tick(1_000) // the late run, then catch-up runs 0 ms apart
@@ -962,6 +966,46 @@ describe("redisq event-loop lag", () => {
       stall(61_000)
       assert.equal(lagged(errors).length, 2, "a minute on: reported again")
       await qs.close() // mocked clearInterval clears the mocked timer
+    } finally {
+      mock.timers.reset()
+      await qs.close()
+    }
+  })
+
+  // A producer-only process sends no heartbeat, so nothing of its can be
+  // taken for dead: a stall is not its problem.
+  test("fake timers: a producer-only queue never warns", async () => {
+    const errors: Error[] = []
+    const qs = await RedisQueues.connect(url, { namespace: ns(), onError: (e) => errors.push(e) })
+    mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() })
+    try {
+      await qs.queue("lagprod", { heartbeatTimeout: 5_000 }) // no dequeue: never beats
+      qs.checkLag() // base run
+      mock.timers.setTime(Date.now() + 6_000)
+      qs.checkLag() // late by 5 s, over half of 5 000 ms: no heartbeat to miss
+      assert.equal(lagged(errors).length, 0)
+    } finally {
+      mock.timers.reset()
+      await qs.close()
+    }
+  })
+
+  // The flag clears only on an on-time run: two late runs in a row are one
+  // stall, even more than the 60 s rate-limit gap apart.
+  test("fake timers: two late runs in a row are one stall, not one a minute", async () => {
+    const errors: Error[] = []
+    const qs = await RedisQueues.connect(url, { namespace: ns(), onError: (e) => errors.push(e) })
+    mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() })
+    try {
+      const q = await qs.queue("lagstall", { heartbeatTimeout: 5_000 })
+      await q.enqueue(serializeJob("a", 1), "")
+      await q.dequeue() // beats: this process holds a claim
+      qs.checkLag() // base run
+      mock.timers.setTime(Date.now() + 61_000)
+      qs.checkLag() // late 1: warns
+      mock.timers.setTime(Date.now() + 61_000)
+      qs.checkLag() // late 2, no on-time run between: same stall
+      assert.equal(lagged(errors).length, 1)
     } finally {
       mock.timers.reset()
       await qs.close()

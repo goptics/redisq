@@ -165,7 +165,8 @@ export class RedisQueue
   // in call order (Go: two groups, so a plain push can pass one with an id).
   private readonly chain = new Group<Op>((batch) => this.runChain(batch), (o) => (o.op === "cancel" ? null : o.op))
   private readonly finishes = new Group<Finish>((batch) => (this.closed ? refused(batch) : this.settle(batch)))
-  private beating = false
+  /** @internal true once this process pops with heartbeats on: it has claims to renew */
+  beating = false
   private ticking = false
   private ticks = 0
   protected closed = false
