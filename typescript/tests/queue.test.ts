@@ -893,7 +893,8 @@ describe("redisq workflow store", () => {
       wf.add("b", new ProducerPriorityQueue<number>(qp), 3).after(a)
       await wf.submit()
       const it = (await qa.dequeue())!
-      const end = { workflow: "fin", task: "a", outcome: "completed" as const, result: JSON.stringify("ninebytes") }
+      // 6 UTF-16 units, 10 UTF-8 bytes: over the 8-byte limit only in bytes
+      const end = { workflow: "fin", task: "a", outcome: "completed" as const, result: JSON.stringify("éééé") }
       assert.deepEqual(await store.finishTask(qa.queueId(), it.ackId, end), { pushed: [], ok: true })
       let r = await store.record("fin")
       assert.deepEqual([r.state, r.tasks[0]!.state, r.tasks[0]!.reason], ["failed", "failed", "varmq: task result too large"])
@@ -948,6 +949,30 @@ describe("redisq workflow store", () => {
     }
   })
 
+  test("listing pages wf:index by score cursor across chunks and ties", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n })
+    try {
+      const store = await qs.workflowStore()
+      // 250 entries, 210 sharing one created_at: ties cross the 200-entry chunk
+      const ids = Array.from({ length: 250 }, (_, i) => `w${String(i).padStart(3, "0")}`)
+      const at = (i: number) => (i < 210 ? 1000 : 2000 + i)
+      const m = raw.multi()
+      ids.forEach((id, i) => {
+        m.addCommand(["ZADD", `redisq:${n}:wf:index`, String(at(i)), id])
+        m.addCommand(["HSET", `redisq:${n}:wf:${id}`, "meta", JSON.stringify({ state: i % 2 ? "failed" : "completed", created_at: at(i), tasks: [] })])
+      })
+      await m.exec()
+      const all = ids.map((id, i) => ({ id, createdAt: at(i) })).sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? -1 : 1))
+      assert.deepEqual(await store.workflowKeys("", 0, 300), all)
+      assert.deepEqual(await store.workflowKeys("", 35, 10), all.slice(35, 45))
+      assert.deepEqual(await store.workflowKeys("failed", 0, 300), all.filter((k) => Number(k.id.slice(1)) % 2))
+      assert.deepEqual((await store.workflows("completed", 0, 3)).map((w) => w.id), all.filter((k) => !(Number(k.id.slice(1)) % 2)).slice(0, 3).map((k) => k.id))
+    } finally {
+      await qs.close()
+    }
+  })
+
   test("purge cancels the workflow items it removes; the store's retention applies", async () => {
     const n = ns()
     const qs = await RedisQueues.connect(url, { namespace: n })
@@ -960,8 +985,14 @@ describe("redisq workflow store", () => {
       wf.add("b", new ProducerPriorityQueue<number>(qb), 2).after(a)
       wf.add("c", new ProducerPriorityQueue<number>(qb), 3).after(a).always()
       await wf.submit()
+      const lone = new Workflow(store, { id: "lone" }) // ended by the purge itself
+      lone.add("a", new ProducerQueue<number>(qa), 1)
+      await lone.submit()
       assert.equal(await qa.enqueue(serializeJob("plain", 0), ""), true)
       await qa.purge()
+      assert.equal((await store.record("lone")).state, "failed")
+      const pttl = (await raw.sendCommand(["PTTL", `redisq:${n}:wf:lone`])) as number
+      assert.ok(pttl > 0 && pttl <= 60_000, `purge used the store's retention: pttl ${pttl}`)
       const r = await store.record("pg")
       assert.deepEqual(states(r), { a: "cancelled", b: "cancelled", c: "pending" })
       assert.equal(r.tasks[0]!.reason, "queue purged")

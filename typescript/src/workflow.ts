@@ -331,6 +331,7 @@ export class RedisWorkflowStore implements WorkflowStore, WorkflowInspector, Wor
         return { pushed: [], ok: false }
     }
 
+    // ponytail: settles on the store's connection; Go uses the live queue object's (same Redis, same scope)
     // Go finishArgs: settleFn's KEYS[1..10], ARGV[1..7]
     const done = state === "completed"
     const keep = q.keep(done)
