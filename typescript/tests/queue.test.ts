@@ -177,6 +177,26 @@ describe("redisq adapter", () => {
     }
   })
 
+  test("enqueue (plain and with an id) and cancelJob of one object reach Redis in call order", async () => {
+    const qs = await RedisQueues.connect(url, { namespace: ns() })
+    try {
+      const q = await qs.queue("order")
+      // j1 goes at once, j2 waits for it: the cancel must not pass j2
+      const p1 = q.enqueue(serializeJob("j1", 1), "j1")
+      const p2 = q.enqueue(serializeJob("j2", 2), "j2")
+      await q.cancelJob("j2")
+      assert.deepEqual(await Promise.all([p1, p2]), [true, true])
+      assert.equal(JSON.parse((await q.dequeue())!.payload).id, "j1")
+      assert.equal(await q.dequeue(), null, "j2 dropped at pop")
+      // A at once; C (plain) and B (with an id) wait: they go C then B
+      assert.ok((await Promise.all([q.enqueue(serializeJob("A", 0), ""), q.enqueue(serializeJob("C", 0), ""), q.enqueue(serializeJob("B", 0), "B")])).every((v) => v))
+      const ids = ((await raw.sendCommand(["LRANGE", q.queueId(), "0", "-1"])) as string[]).map((v) => JSON.parse(v).id as string)
+      assert.deepEqual(ids, ["A", "C", "B"])
+    } finally {
+      await qs.close()
+    }
+  })
+
   test("enqueue with an id stores once across two RedisQueues", async () => {
     const n = ns()
     const a = await RedisQueues.connect(url, { namespace: n })

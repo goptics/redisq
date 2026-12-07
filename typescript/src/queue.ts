@@ -94,6 +94,9 @@ interface Reservation {
 
 type FinishState = "completed" | "failed" | "cancelled"
 
+/** One call of the push chain: a push, a push with an id, a cancel (alone). */
+type Op = { op: "push"; data: string } | { op: "once"; id: string; data: string } | { op: "cancel"; id: string }
+
 /** One finish waiting for a settle call (Go finishReq). */
 interface Finish {
   ackId: string
@@ -158,8 +161,9 @@ export class RedisQueue
   private readonly cancelHooks = new Set<(jobId: string) => void>()
   // group commits (Go pushes, oncePushes, finishes; group.ts). A batch that
   // starts after close fails, as Go's (Close cancels the context it runs on).
-  private readonly pushes = new Group<string>((items) => (this.closed ? refused(items) : this.pushBatch(items)))
-  private readonly oncePushes = new Group<[id: string, data: string]>((items) => (this.closed ? refused(items) : this.pushOnceBatch(items)))
+  // Pushes, pushes with an id and cancels share one chain: they reach Redis
+  // in call order (Go: two groups, so a plain push can pass one with an id).
+  private readonly chain = new Group<Op>((batch) => this.runChain(batch), (o) => (o.op === "cancel" ? null : o.op))
   private readonly finishes = new Group<Finish>((batch) => (this.closed ? refused(batch) : this.settle(batch)))
   private beating = false
   private ticking = false
@@ -237,13 +241,29 @@ export class RedisQueue
    * a repeat within the dedupe window stores nothing and still resolves true
    * (the script reply can't tell a repeat from a push that woke no one).
    * false: closed, or JSON Redis Lua can't decode (Go luaDecodable).
-   * Overlapping calls of one object go as one script call (group commit);
-   * a Redis error rejects every call of it.
+   * Overlapping calls of one object go as one script call (group commit),
+   * in call order with cancelJob; a Redis error rejects every call of it.
    */
   enqueue(payload: string, id: string): Promise<boolean> {
     if (this.closed || !luaDecodable(payload)) return Promise.resolve(false)
-    if (id === "") return this.pushes.do(payload, bytes(payload))
-    return this.oncePushes.do([id, payload], bytes(payload))
+    const op: Op = id === "" ? { op: "push", data: payload } : { op: "once", id, data: payload }
+    return this.chain.do(op, bytes(payload))
+  }
+
+  /** Runs one chain batch: neighbours of one kind (group.ts). */
+  private async runChain(batch: Op[]): Promise<boolean[]> {
+    const pushes: string[] = []
+    const once: Array<[string, string]> = []
+    for (const o of batch) {
+      if (o.op === "cancel") {
+        if (this.closed) throw new Error("redisq: queue closed")
+        return [(await run(this.host.client, "cancelJob", [this.k("jobs"), this.k("cancelled"), this.control], [o.id, cancelTTL])) !== 0]
+      }
+      if (o.op === "push") pushes.push(o.data)
+      else once.push([o.id, o.data])
+    }
+    if (this.closed) return refused(batch)
+    return pushes.length > 0 ? this.pushBatch(pushes) : this.pushOnceBatch(once)
   }
 
   /** Go pushBatch: listPushWakeN for items, pushed in order. */
@@ -598,13 +618,13 @@ export class RedisQueue
    * Asks every process to cancel job id: a waiting job is dropped by the pop
    * that would hand it out (record and outcome cancelled), a running one is
    * announced to onCancel. JobEndedError when its record shows it ended. An
-   * unknown id is marked too (24 h).
+   * unknown id is marked too (24 h). Goes after this object's earlier
+   * enqueue calls, still queued or in flight (one chain).
    */
   async cancelJob(id: string): Promise<void> {
     if (id === "") throw new Error("redisq: empty job id")
     if (this.closed) throw new Error("redisq: queue closed")
-    const n = await run(this.host.client, "cancelJob", [this.k("jobs"), this.k("cancelled"), this.control], [id, cancelTTL])
-    if (n === 0) throw new JobEndedError()
+    if (!(await this.chain.do({ op: "cancel", id }, 0))) throw new JobEndedError()
   }
 
   /**
