@@ -120,7 +120,7 @@ export class RedisQueue implements IDistributedQueue {
     await this.tick()
   }
 
-  private k(suffix: string): string {
+  protected k(suffix: string): string {
     return this.base + ":" + suffix
   }
 
@@ -298,10 +298,10 @@ export class RedisQueue implements IDistributedQueue {
     if (this.closed) return false
     const done = state === "completed"
     const keep = done ? this.keepCompleted : this.keepFailed
-    const [mine, other] = done ? ["completed", "failed"] : ["failed", "completed"]
+    const other = done ? "failed" : "completed"
     const keys = [
       this.k("nacked"), this.k("timeouts"), this.k("started"), this.k("attempts"), this.k("stats"),
-      this.k("jobs"), this.k(mine!), this.k(other!), this.k("cancelled"),
+      this.k("jobs"), this.k(state), this.k(other), this.k("cancelled"),
     ]
     if (this.kind === "prio") keys.push(this.k("prio"))
     // ponytail: hint "" (Lua decodes the item); Go passes the envelope id it read (itemHint), same outcome
@@ -502,13 +502,13 @@ export class RedisPriorityQueue extends RedisQueue implements IDistributedPriori
   /** Stores payload at priority (lower first); a non-empty id is Go EnqueueOnce (see RedisQueue.enqueue). */
   async enqueueWithPriority(payload: string, priority: number, id: string): Promise<boolean> {
     if (this.closed || !luaDecodable(payload)) return false
-    const keys = [this.base, this.base + ":seq", this.base + ":idle", this.base + ":stats"]
-    const wake = this.base + ":wake:"
+    const keys = [this.base, this.k("seq"), this.k("idle"), this.k("stats")]
+    const wake = this.k("wake:")
     const c = this.host.client
     if (id === "") {
       await run(c, "zsetPushWake", keys, [payload, 0, priority, wake])
     } else {
-      const once = [...keys, this.base + ":cancelled", this.base + ":jobs", this.base + ":completed", this.base + ":failed", this.base + ":dedup:" + id]
+      const once = [...keys, this.k("cancelled"), this.k("jobs"), this.k("completed"), this.k("failed"), this.k("dedup:" + id)]
       await run(c, "zsetPushWakeOnce", once, [payload, 0, priority, wake, id, this.window])
     }
     return true
