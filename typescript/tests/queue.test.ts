@@ -406,6 +406,16 @@ describe("redisq results, outcomes, cancel, pause, inspection, instances", () =>
       const q = await qs.queue("lost")
       const got = outcome(q, "l1")
       await until(async () => ((await numsub(q.queueId() + ":done:l1")) === 1 ? true : null))
+      // each sweep reads the one watched id once
+      const client = (qs as unknown as { client: Client }).client
+      const send = client.sendCommand.bind(client)
+      const reads: number[] = []
+      client.sendCommand = ((args: string[], ...rest: unknown[]) => {
+        if (args[0] === "HMGET" && args[1] === q.queueId() + ":jobs") reads.push(args.length - 2)
+        return (send as (...a: unknown[]) => unknown)(args, ...rest)
+      }) as typeof client.sendCommand
+      await until(async () => (reads.length > 0 ? true : null), 2_500)
+      assert.deepEqual(reads, [1])
       // a record with no message, as after a reconnect
       await raw.sendCommand(["HSET", q.queueId() + ":jobs", "l1", '{"id":"l1","state":"failed","item":null,"attempts":1,"errors":[{"attempt":1,"at":1,"error":"lost"}]}'])
       assert.deepEqual(await got, { id: "l1", state: "failed", error: "lost" })
@@ -642,6 +652,14 @@ describe("redisq results, outcomes, cancel, pause, inspection, instances", () =>
       assert.deepEqual(seen, [])
       await pq.resume() // another process's resume wakes this worker
       await until(async () => (seen.length === 3 ? true : null), 5_000)
+
+      // own pause and resume through the facade
+      await facade.pause()
+      for (let i = 3; i < 5; i++) await pq.enqueue(serializeJob(`p${i}`, i), "")
+      await sleep(1_300)
+      assert.equal(seen.length, 3)
+      await facade.resume()
+      await until(async () => (seen.length === 5 ? true : null), 5_000)
     } finally {
       await worker.stopAndWait()
       await consumer.close()

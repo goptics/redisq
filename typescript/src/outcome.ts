@@ -47,6 +47,7 @@ export class Outcomes {
     set.add(w)
     // written in this tick, before a caller's enqueue that follows; a second
     // watcher gets the first one's SUBSCRIBE, still in flight or done
+    // ponytail: one SUBSCRIBE per newly watched id (N commands, pipelined); Go coalesces concurrent watches into one
     const ready = this.host.listen([this.prefix + id], this.listener).catch((error: unknown) => this.fail(error)) // the sweep catches up
     if (!early) this.queueCatch(id, ready)
     return {
@@ -86,11 +87,10 @@ export class Outcomes {
     if (this.sweeping || this.closed || this.byId.size === 0) return
     this.sweeping = true
     try {
-      const ids: string[] = []
-      for (const [id, set] of this.byId) {
-        if (ids.length === maxCatchUp) break
-        ids.push(id)
+      const ids = [...this.byId.keys()].slice(0, maxCatchUp)
+      for (const id of ids) {
         // to the back: Go's random map order rotates a larger set, a Map's insertion order would not
+        const set = this.byId.get(id)!
         this.byId.delete(id)
         this.byId.set(id, set)
       }
