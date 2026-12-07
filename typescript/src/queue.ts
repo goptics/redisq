@@ -1,7 +1,26 @@
 import { randomBytes } from "node:crypto"
 import { ClientClosedError } from "@redis/client"
-import type { IDistributedPriorityQueue, IDistributedQueue, PendingItem } from "@goptics/varmq"
-import { report, run, type Arg, type Client } from "./script.ts"
+import { JobEndedError } from "@goptics/varmq"
+import type {
+  CancelAcknowledgeable,
+  CancelNotifier,
+  IDistributedPriorityQueue,
+  IDistributedQueue,
+  JobCanceller,
+  JobOutcome,
+  JobRecord,
+  JobState,
+  OutcomeSubscriber,
+  PauseNotifier,
+  PendingItem,
+  QueueInspector,
+  QueuePauser,
+  QueueStats,
+  ResultAcknowledgeable,
+} from "@goptics/varmq"
+import { recordJob, rowJob } from "./inspect.ts"
+import { Outcomes } from "./outcome.ts"
+import { multi, run, type Arg, type Client, type Report } from "./script.ts"
 
 /**
  * Per-queue options, all times in ms. Defaults are Go redisq's (queue.go
@@ -25,11 +44,19 @@ export interface Retention {
   age: number
 }
 
+/** A pub/sub message handler: (message, channel). */
+export type Listener = (message: string, channel: string) => void
+
 /** What a queue needs of its RedisQueues. */
 export interface QueueHost {
   readonly client: Client
-  readonly sub: Client
   readonly scope: string
+  /** The RedisQueues error sink. */
+  readonly report: Report
+  /** Routes channels to fn on the one subscriber; resolves once subscribed. */
+  listen(channels: readonly string[], fn: Listener): Promise<void>
+  /** Stops routing channels to fn. */
+  unlisten(channels: readonly string[], fn: Listener): Promise<void>
   forget(q: RedisQueue): void
 }
 
@@ -46,6 +73,8 @@ const releaseTimeout = 3_000 // Go release
 const wfTries = 3
 const wfRetention = 7 * 24 * 3_600_000 // Go defaultWFRetention
 const cjsonMaxDepth = 1000
+const cancelTTL = 24 * 3_600_000 // Go cancelTTL: a cancel mark lasts a day
+const cancelScan = 50_000 // failed records one jobs("cancelled") call reads at most
 
 const base32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 
@@ -65,16 +94,30 @@ const ms = (n: number) => Math.max(0, Math.floor(n))
 
 /**
  * FIFO queue on Redis (Go redisq Queue): acknowledged pops, heartbeats,
- * wakes for idle consumers. Wire-compatible with Go: same keys, scripts,
- * ack IDs. Make it with RedisQueues.queue.
+ * wakes for idle consumers, results and outcomes, cancel, pause,
+ * inspection. Wire-compatible with Go: same keys, scripts, ack IDs. Make it
+ * with RedisQueues.queue.
  */
-export class RedisQueue implements IDistributedQueue {
+export class RedisQueue
+  implements
+    IDistributedQueue,
+    ResultAcknowledgeable,
+    OutcomeSubscriber,
+    JobCanceller,
+    CancelNotifier,
+    CancelAcknowledgeable,
+    QueuePauser,
+    PauseNotifier,
+    QueueInspector
+{
   protected readonly host: QueueHost
   protected readonly base: string
   protected readonly kind: Kind
   private readonly ackPrefix = randText() + randText() // Go newOwnerID: 52 chars, ack IDs 78 bytes
   private readonly wakePrefix: string
   private readonly wakeChannel: string
+  private readonly control: string // <base>:control: pause, resume, cancel messages
+  private readonly outcomes: Outcomes
   private readonly vt: number // s
   private readonly hbt: number // s
   protected readonly window: number // ms
@@ -88,7 +131,16 @@ export class RedisQueue implements IDistributedQueue {
   private popRun = 0
   private consumer = false
   private idle = false
-  private paused = false // ponytail: pop/sweep view only; pause API is phase 2
+  // pause as this object last saw it (Go pause.go): set by its own pause and
+  // resume, pops, the sweep, control messages. pauseGen moves on at each
+  // pause, resume and control message; a pop or sweep reply sets the flag
+  // only if it did not move since its call went out (observe).
+  private pausedNow = false
+  private pauseGen = 0
+  private pauseTold = false // what the hooks last heard
+  private pauseKicked = false
+  private readonly pauseHooks = new Set<(paused: boolean) => void>()
+  private readonly cancelHooks = new Set<(jobId: string) => void>()
   private beating = false
   private ticking = false
   private ticks = 0
@@ -102,6 +154,8 @@ export class RedisQueue implements IDistributedQueue {
     this.kind = kind
     this.wakePrefix = base + ":wake:"
     this.wakeChannel = this.wakePrefix + this.ackPrefix
+    this.control = base + ":control"
+    this.outcomes = new Outcomes(host, base + ":jobs", base + ":done:", this.onMessage)
     this.vt = ms(opts.visibilityTimeout ?? 300_000) / 1000
     const hb = opts.heartbeatTimeout ?? 30_000
     this.hbt = hb > 0 ? Math.max(hb, minHeartbeat) / 1000 : 0
@@ -115,10 +169,17 @@ export class RedisQueue implements IDistributedQueue {
       : { most: 10_000, age: failedAge }
   }
 
-  /** @internal subscribes the wake channel (presence), then sweeps once, as Go start(). */
+  /** @internal subscribes the wake channel (presence) and :control, then sweeps once, as Go start(). */
   async open(): Promise<void> {
-    await this.host.sub.SUBSCRIBE(this.wakeChannel, (message: string) => this.broadcast(message))
+    await this.host.listen([this.wakeChannel, this.control], this.onMessage)
     await this.tick()
+  }
+
+  /** Go handle: control and outcome messages, else a wake. */
+  private readonly onMessage: Listener = (message, channel) => {
+    if (channel === this.control) this.controlMessage(message)
+    else if (channel.startsWith(this.base + ":done:")) this.outcomes.message(channel.slice(this.base.length + 6), message)
+    else this.broadcast(message)
   }
 
   protected k(suffix: string): string {
@@ -202,22 +263,23 @@ export class RedisQueue implements IDistributedQueue {
     const ackId = this.ackIdOf(resv(r.start), 1)
     const args = [this.vt, ackId, consumer, ...this.cancelArgs(), this.hbt, this.ackPrefix]
     const script = this.kind === "prio" ? "zsetAckPopOne" : "listAckPopOne"
+    const g = this.pauseGen
     let reply: unknown
     try {
       do reply = await run(this.host.client, script, this.popKeys(), args)
       while (reply === -1) // drop budget spent, nothing handed out: ackId still free
     } catch (error) {
       if (this.retryPop === null) this.retryPop = r
-      this.idle = !this.paused
+      this.idle = !this.pausedNow
       throw error
     }
     if (typeof reply !== "string") {
       // 0: paused (pausedOne); nil: empty, so not paused (the script joined :idle)
-      this.paused = reply === 0
-      this.idle = !this.paused
+      this.observe(g, reply === 0)
+      this.idle = !this.pausedNow
       return null
     }
-    this.paused = false
+    this.observe(g, false)
     this.idle = false
     this.beating = this.hbt > 0
     this.claims.add(ackId)
@@ -248,6 +310,7 @@ export class RedisQueue implements IDistributedQueue {
     }
     let popped: string[] = []
     let remaining = 0
+    const g = this.pauseGen
     for (let last = -1; ; last = remaining) {
       let reply: unknown[]
       try {
@@ -258,11 +321,11 @@ export class RedisQueue implements IDistributedQueue {
       }
       if (reply.length > 2) {
         // {0, {}, 1}: paused (pausedBatch); popLen stays for the resume
-        this.paused = true
+        this.observe(g, true)
         this.idle = false
         return { items: [], remaining: 0 }
       }
-      this.paused = false // the pause gate let it through
+      this.observe(g, false) // the pause gate let it through
       popped = reply[1] as string[]
       remaining = reply[0] as number
       // nothing handed out with items left: drop budget ran out; pop again while the queue shrinks
@@ -282,7 +345,7 @@ export class RedisQueue implements IDistributedQueue {
       this.popRun = 0
       if (run > 0) this.popLen = run
     }
-    this.idle = remaining === 0 && popped.length < slots && !this.paused
+    this.idle = remaining === 0 && popped.length < slots && !this.pausedNow
     return { items, remaining }
   }
 
@@ -290,26 +353,46 @@ export class RedisQueue implements IDistributedQueue {
 
   /** Settles completed. Already settled, requeued or purged: true, no change (spec 6.3). */
   acknowledge(ackId: string): Promise<boolean> {
-    return this.finish(ackId, "completed", "")
+    return this.finish(ackId, "completed", "", "")
+  }
+
+  /**
+   * acknowledge that keeps resultJson in the record ("result") and outcome,
+   * bytes as given (Lua splices them raw). Not JSON: false, no change (Go
+   * AcknowledgeResult).
+   */
+  acknowledgeResult(ackId: string, resultJson: string): Promise<boolean> {
+    if (!validJSON(resultJson)) return Promise.resolve(false)
+    return this.finish(ackId, "completed", "", resultJson)
   }
 
   /** Settles failed for good with reason; never requeues. */
   reject(ackId: string, reason: string): Promise<boolean> {
-    return this.finish(ackId, "failed", reason)
+    return this.finish(ackId, "failed", reason, "")
   }
 
-  private async finish(ackId: string, state: "completed" | "failed", reason: string): Promise<boolean> {
+  /**
+   * A job that stopped because it was cancelled: as reject (counted failed,
+   * failed retention, never requeued), record and outcome state cancelled
+   * with reason as the error (spec 6.14).
+   */
+  acknowledgeCancelled(ackId: string, reason: string): Promise<boolean> {
+    return this.finish(ackId, "cancelled", reason, "")
+  }
+
+  private async finish(ackId: string, state: "completed" | "failed" | "cancelled", reason: string, result: string): Promise<boolean> {
     if (this.closed) return false
     const done = state === "completed"
+    // a cancelled job is indexed, kept and counted as failed
     const keep = done ? this.keepCompleted : this.keepFailed
-    const other = done ? "failed" : "completed"
+    const [mine, other] = done ? ["completed", "failed"] : ["failed", "completed"]
     const keys = [
       this.k("nacked"), this.k("timeouts"), this.k("started"), this.k("attempts"), this.k("stats"),
-      this.k("jobs"), this.k(state), this.k(other), this.k("cancelled"),
+      this.k("jobs"), this.k(mine!), this.k(other!), this.k("cancelled"),
     ]
     if (this.kind === "prio") keys.push(this.k("prio"))
     // ponytail: hint "" (Lua decodes the item); Go passes the envelope id it read (itemHint), same outcome
-    const res = (await run(this.host.client, "settleOne", keys, [ackId, state, reason, "", "", keep.most, keep.age, this.k("done:")])) as number
+    const res = (await run(this.host.client, "settleOne", keys, [ackId, state, reason, result, "", keep.most, keep.age, this.k("done:")])) as number
     if (res < 0) return false // -1: result not JSON
     this.claims.delete(ackId)
     return true
@@ -352,7 +435,7 @@ export class RedisQueue implements IDistributedQueue {
       try {
         fn(action)
       } catch (error) {
-        report(error) // a throwing listener must not kill the pub/sub reader
+        this.host.report(error) // a throwing listener must not kill the pub/sub reader
       }
     }
   }
@@ -360,7 +443,7 @@ export class RedisQueue implements IDistributedQueue {
   private markIdle(): void {
     if (!this.consumer) return
     this.idle = true
-    this.host.client.sendCommand(["SADD", this.k("idle"), this.ackPrefix]).catch(report)
+    this.host.client.sendCommand(["SADD", this.k("idle"), this.ackPrefix]).catch(this.host.report)
   }
 
   private async wake(n: number): Promise<void> {
@@ -385,12 +468,14 @@ export class RedisQueue implements IDistributedQueue {
     try {
       const keys = [...this.requeueKeys(), this.k("heartbeats"), this.k("heartbeats:clock"), this.k("presence"), this.k("paused"), this.k("cancelled")]
       const script = this.kind === "prio" ? "zsetTick" : "listTick"
+      const g = this.pauseGen
       const r = (await run(this.host.client, script, keys, [this.ackPrefix, this.hbt, sweepGap, this.wakePrefix, presenceGrace])) as number[]
       if (r[1] === 1 && this.hbt > 0 && this.beating) {
         this.beating = false
-        report(`queue ${this.base}: taken for dead (heartbeat ran out, or pub/sub connection and sweep gone); its unacknowledged items may have been requeued to other consumers`)
+        this.host.report(new Error(`queue ${this.base}: taken for dead (heartbeat ran out, or pub/sub connection and sweep gone); its unacknowledged items may have been requeued to other consumers`))
       }
-      this.paused = r[2] === 1
+      // the sweep reads :paused each second: a lost control message costs at most that (spec 6.8)
+      this.observe(g, r[2] === 1)
       if (r[0]! > 0) await this.wake(r[0]!)
       if (++this.ticks % 60 === 0) {
         // ponytail: a minute is fine against hour-long ages (Go same)
@@ -403,11 +488,258 @@ export class RedisQueue implements IDistributedQueue {
     }
   }
 
+  /** @internal Go sweepOutcomes: re-reads watched jobs' records (lost messages). */
+  sweepOutcomes(): Promise<void> {
+    return this.closed ? Promise.resolve() : this.outcomes.sweep()
+  }
+
   /** @internal Go nudge: pokes this consumer while items wait; rejoins idle when empty. */
   async nudge(): Promise<void> {
     if (this.closed || !this.consumer) return
     const n = (await run(this.host.client, "nudge", [this.base, this.k("idle")], [this.lenCmd, this.ackPrefix, this.idle ? "1" : "0"])) as number
     if (n > 0) this.broadcast("enqueued")
+  }
+
+  // ---- outcomes (Go outcome.go, spec 6.13)
+
+  /**
+   * Calls fn once when job id completes, fails or is cancelled in any
+   * process; a job whose record is still kept is reported even if it ended
+   * before the call. The watch then ends by itself; cancel stops it early.
+   * Empty id or closed queue: watches nothing. close drops watchers uncalled.
+   */
+  watchOutcome(id: string, fn: (outcome: JobOutcome) => void): () => void {
+    return this.outcomes.watch(id, fn, false).cancel
+  }
+
+  /**
+   * watchOutcome in two steps: fn hears only published outcomes until
+   * catchUp, which reads the record as watchOutcome does. The core
+   * subscribes before an enqueue with an id and catches up after it.
+   */
+  subscribeOutcome(id: string, fn: (outcome: JobOutcome) => void): { catchUp: () => void; cancel: () => void } {
+    return this.outcomes.watch(id, fn, true)
+  }
+
+  // ---- cancel (Go cancel.go, spec 6.14)
+
+  /**
+   * Asks every process to cancel job id: a waiting job is dropped by the pop
+   * that would hand it out (record and outcome cancelled), a running one is
+   * announced to onCancel. JobEndedError when its record shows it ended. An
+   * unknown id is marked too (24 h).
+   */
+  async cancelJob(id: string): Promise<void> {
+    if (id === "") throw new Error("redisq: empty job id")
+    if (this.closed) throw new Error("redisq: queue closed")
+    const n = await run(this.host.client, "cancelJob", [this.k("jobs"), this.k("cancelled"), this.control], [id, cancelTTL])
+    if (n === 0) throw new JobEndedError()
+  }
+
+  /**
+   * Calls fn with the job ID of each cancel request on the queue, from any
+   * process, until stop. A request whose mark is gone by the time it arrives
+   * (the job finished or was re-added) is dropped; a lost message is not repeated.
+   */
+  onCancel(fn: (jobId: string) => void): () => void {
+    this.cancelHooks.add(fn)
+    return () => void this.cancelHooks.delete(fn)
+  }
+
+  /** Go cancelRequested: checks id's mark (stale message), then the hooks; a failed check calls them anyway. */
+  private cancelRequested(id: string): void {
+    if (id === "" || this.cancelHooks.size === 0) return
+    run(this.host.client, "cancelLive", [this.k("cancelled")], [id]).then(
+      (live) => live !== 0 && this.callCancel(id),
+      (error: unknown) => {
+        if (this.closed) return
+        this.host.report(error)
+        this.callCancel(id)
+      },
+    )
+  }
+
+  private callCancel(id: string): void {
+    for (const fn of [...this.cancelHooks]) {
+      try {
+        fn(id)
+      } catch (error) {
+        this.host.report(error)
+      }
+    }
+  }
+
+  // ---- pause (Go pause.go, spec 6.7, 6.8)
+
+  /**
+   * Stops every consumer of the queue, in every process, taking items until
+   * resume. Enqueue, ack, reject, requeues work as before. Idempotent: the
+   * first pause time is kept.
+   */
+  async pause(): Promise<void> {
+    if (this.closed) throw new Error("redisq: queue closed")
+    await run(this.host.client, "pause", [this.k("paused"), this.control], [])
+    this.pauseGen++
+    this.setPaused(true)
+  }
+
+  /** Undoes pause and wakes idle consumers, as an enqueue does. Idempotent. */
+  async resume(): Promise<void> {
+    if (this.closed) throw new Error("redisq: queue closed")
+    await run(this.host.client, "resume", [this.k("paused"), this.base, this.k("idle"), this.control], [this.wakePrefix, this.lenCmd])
+    this.pauseGen++
+    this.setPaused(false)
+  }
+
+  /** The pause as this object last saw it. No I/O. */
+  paused(): boolean {
+    return this.pausedNow
+  }
+
+  /**
+   * Calls fn with the state each time this object sees it change (own pause
+   * or resume, a pop or sweep, a control message), in order, until cancel.
+   */
+  onPauseChange(fn: (paused: boolean) => void): () => void {
+    this.pauseHooks.add(fn)
+    return () => void this.pauseHooks.delete(fn)
+  }
+
+  /**
+   * Go control: messages are hints (spec 6.8). "resumed" is taken as is (a
+   * wrong one costs one refused pop); "paused:" only re-reads the key, so a
+   * forged one never stops this consumer; "cancel:<id>" goes to onCancel.
+   * Unknown ones are ignored.
+   */
+  private controlMessage(message: string): void {
+    if (message === "resumed") {
+      this.pauseGen++
+      this.setPaused(false)
+    } else if (message.startsWith("paused:")) {
+      const g = ++this.pauseGen
+      this.host.client.sendCommand(["EXISTS", this.k("paused")]).then(
+        (n) => this.pauseGen === g && this.setPaused((n as unknown) === 1),
+        (error: unknown) => !this.closed && this.host.report(error),
+      )
+    } else if (message.startsWith("cancel:")) {
+      this.cancelRequested(message.slice(7))
+    }
+  }
+
+  /** Applies p, read by a call that went out at gen g, unless a pause, resume or control message came since. */
+  private observe(g: number, p: boolean): void {
+    // ponytail: a change landing between the read and the set still loses; the next pop or sweep (<= 1 s) corrects it (Go same)
+    if (this.pauseGen === g) this.setPaused(p)
+  }
+
+  private setPaused(p: boolean): void {
+    if (this.pausedNow === p) return
+    this.pausedNow = p
+    if (this.pauseKicked) return
+    this.pauseKicked = true
+    queueMicrotask(() => this.tellPause()) // off the caller: a hook may pop
+  }
+
+  /** Go pauseLoop: hooks hear the state when it differs from what they last heard; a resume also wakes this consumer. */
+  private tellPause(): void {
+    this.pauseKicked = false
+    const now = this.pausedNow
+    if (now === this.pauseTold || this.closed) return
+    this.pauseTold = now
+    for (const fn of [...this.pauseHooks]) {
+      try {
+        fn(now)
+      } catch (error) {
+        this.host.report(error)
+      }
+    }
+    // a paused consumer is not in :idle, so the resume's wake skips it
+    if (!now) this.broadcast("enqueued")
+  }
+
+  // ---- inspection (Go inspect.go, spec 7)
+
+  /** Counts, totals and pause, read in one MULTI; the pause from Redis, not this object's view. */
+  async queueStats(signal?: AbortSignal): Promise<QueueStats> {
+    const r = await multi(this.host.client, [
+      [this.lenCmd, this.base],
+      ["HLEN", this.k("nacked")],
+      ["ZCARD", this.k("completed")],
+      ["ZCARD", this.k("failed")],
+      ["HMGET", this.k("stats"), "submitted", "completed", "failed"],
+      ["GET", this.k("paused")],
+    ], signal)
+    const [pending, processing, completed, failed] = r as number[]
+    const t = (r[4] as Array<string | null>).map((v) => (v != null && /^\d+$/.test(v) ? Number(v) : 0))
+    const at = r[5] as string | null
+    const s: QueueStats = {
+      counts: { pending: pending!, processing: processing!, completed: completed!, failed: failed! },
+      totals: { submitted: t[0]!, completed: t[1]!, failed: t[2]! },
+      paused: at != null,
+    }
+    if (at != null && /^-?\d+$/.test(at)) s.pausedAt = Number(at) // not an integer: no pausedAt (spec 7.1)
+    return s
+  }
+
+  /**
+   * Up to limit jobs in state, skipping offset: pending in hand-out order,
+   * processing by ack ID, completed, failed and cancelled newest first. A
+   * record that doesn't parse is left out. "waiting" (workflow only): an
+   * empty page. "cancelled": the failed records with state cancelled (spec 7.2).
+   */
+  async jobs(state: JobState, offset: number, limit: number, signal?: AbortSignal): Promise<JobRecord[]> {
+    switch (state) {
+      case "pending":
+      case "processing":
+      case "completed":
+      case "failed":
+      case "cancelled":
+        break
+      case "waiting":
+        return []
+      default:
+        throw new Error(`redisq: unknown job state ${JSON.stringify(state)}`)
+    }
+    limit = Math.floor(limit)
+    if (!(limit > 0)) return []
+    offset = Math.max(0, Math.floor(offset) || 0)
+    if (state === "cancelled") return this.cancelledJobs(offset, limit, signal)
+    const rows = await this.jobPage(state, offset, offset + limit - 1, signal)
+    if (state === "pending" || state === "processing") return rows.map((row) => rowJob(row, state))
+    const out: JobRecord[] = []
+    for (const rec of rows) {
+      const j = typeof rec === "string" ? recordJob(rec) : null // null: trimmed between the two reads
+      if (j) out.push(j)
+    }
+    return out
+  }
+
+  private async jobPage(state: JobState, start: number, stop: number, signal?: AbortSignal): Promise<unknown[]> {
+    const keys = [this.base, this.k("nacked"), this.k("started"), this.k("attempts"), this.k("jobs"), this.k("completed"), this.k("failed")]
+    return (await run(this.host.client, "jobs", keys, [state, start, stop, this.kind === "prio" ? "1" : "0"], { abortSignal: signal })) as unknown[]
+  }
+
+  /**
+   * The failed records with state cancelled, newest first, the page taken
+   * after the filter.
+   * ponytail: scans :failed (no cancelled index, spec 7.2), at most 50 000
+   * records per call; past that the page ends early.
+   */
+  private async cancelledJobs(offset: number, limit: number, signal?: AbortSignal): Promise<JobRecord[]> {
+    const chunk = 500
+    const out: JobRecord[] = []
+    let skip = offset
+    for (let start = 0; start < cancelScan && out.length < limit; start += chunk) {
+      const rows = await this.jobPage("failed", start, start + chunk - 1, signal)
+      for (const rec of rows) {
+        const j = typeof rec === "string" ? recordJob(rec) : null
+        if (j?.state !== "cancelled") continue
+        if (skip > 0) skip--
+        else if (out.push(j) === limit) break
+      }
+      if (rows.length < chunk) break
+    }
+    return out
   }
 
   // ---- purge (Go workflow.go purge, spec 6.6)
@@ -481,13 +813,13 @@ export class RedisQueue implements IDistributedQueue {
     const bound = { timeout: releaseTimeout, rejectInFlight: true }
     try {
       // Go leave(): best effort; a failure must not skip the release
-      await c.sendCommand(["SREM", this.k("idle"), this.ackPrefix], bound).catch(report)
+      await c.sendCommand(["SREM", this.k("idle"), this.ackPrefix], bound).catch(this.host.report)
       if (this.ackSeq > 0n) {
         const script = this.kind === "prio" ? "zsetRelease" : "listRelease"
         const keys = [...this.requeueKeys(), this.k("heartbeats"), this.k("presence")]
         try {
           const n = (await run(c, script, keys, [this.ackPrefix], bound)) as number
-          if (n > 0) await run(c, "wakeIdle", [this.k("idle")], [this.wakePrefix, n], bound).catch(report) // Go logs it
+          if (n > 0) await run(c, "wakeIdle", [this.k("idle")], [this.wakePrefix, n], bound).catch(this.host.report) // Go logs it
         } catch (error) {
           // client already closed: the heartbeat runs out instead (Go: ErrClosed returns nil)
           if (!(error instanceof ClientClosedError)) throw error
@@ -496,7 +828,11 @@ export class RedisQueue implements IDistributedQueue {
     } finally {
       this.listeners.length = 0
       this.claims.clear()
-      await this.host.sub.UNSUBSCRIBE(this.wakeChannel).catch(() => {}) // subscriber already gone: nothing to drop
+      this.pauseHooks.clear()
+      this.cancelHooks.clear()
+      // outcome watchers dropped without a call (Go outcomes.close)
+      const channels = [this.wakeChannel, this.control, ...this.outcomes.close()]
+      await this.host.unlisten(channels, this.onMessage).catch(() => {}) // subscriber already gone: nothing to drop
       this.host.forget(this) // last: RedisQueues.close waits for this close
     }
   }

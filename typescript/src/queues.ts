@@ -1,10 +1,21 @@
 import { createClient } from "@redis/client"
-import { RedisPriorityQueue, RedisQueue, type Kind, type QueueHost, type QueueOptions } from "./queue.ts"
-import { report, type Client } from "./script.ts"
+import { decodeInstanceRecord, encodeInstanceRecord, reportInstances } from "@goptics/varmq"
+import type { InstanceRecord, InstanceRegistry } from "@goptics/varmq"
+import { RedisPriorityQueue, RedisQueue, type Kind, type Listener, type QueueHost, type QueueOptions } from "./queue.ts"
+import { multi, run, type Client, type Report } from "./script.ts"
 
 export interface ConnectOptions {
   /** Scopes every key and channel: redisq:<ns>:fifo:{key}. Go WithNamespace. No '{' or '}'. */
   namespace?: string
+  /**
+   * Reports this process's Instance Record every this many ms (1_000 to
+   * 60_000) through core reportInstances; close removes it. Go
+   * WithInstanceReports. Call core setInstanceId first: read once, here.
+   * One RedisQueues per namespace and process.
+   */
+  instanceReports?: number
+  /** Gets every background error (sweep, wake, subscribe, client, hooks). Default console.error. */
+  onError?: (error: Error) => void
 }
 
 export interface ClientOptions extends ConnectOptions {
@@ -15,13 +26,19 @@ export interface ClientOptions extends ConnectOptions {
 const offlineQueue = 10_000 // commands held while reconnecting; more reject
 const closeBound = 3_000
 const connectBound = 10_000
+const pruneAfter = 300_000 // Go pruneAfterMS (spec 8.3)
+
+interface Route {
+  fns: Set<Listener>
+  ready: Promise<void>
+}
 
 /**
  * Redis storage of one server and namespace (Go redisq.New). Owns one
  * command client and one subscriber; runs every queue's sweep and nudge
  * on one 1 s timer.
  */
-export class RedisQueues {
+export class RedisQueues implements InstanceRegistry {
   private readonly client: Client
   private readonly sub: Client
   private readonly own: boolean
@@ -29,16 +46,27 @@ export class RedisQueues {
   private readonly scope: string
   private readonly queues = new Set<RedisQueue>()
   private readonly host: QueueHost
+  private readonly report: Report
+  private readonly routes = new Map<string, Route>() // subscribed channel -> its queue objects' listeners
   private timer: ReturnType<typeof setInterval> | null = null
   private closing: Promise<void> | null = null
+  private reports: { stop: AbortController; done: Promise<void> } | null = null
 
-  private constructor(client: Client, sub: Client, own: boolean, namespace: string, addr: string, db: number) {
+  private constructor(client: Client, sub: Client, own: boolean, namespace: string, addr: string, db: number, report: Report) {
     this.client = client
     this.sub = sub
     this.own = own
+    this.report = report
     this.prefix = namespace === "" ? "redisq:" : `redisq:${namespace}:`
     this.scope = `redisq:${addr}/${db}/${this.prefix}`
-    this.host = { client, sub, scope: this.scope, forget: (q) => this.queues.delete(q) }
+    this.host = {
+      client,
+      scope: this.scope,
+      report,
+      listen: (channels, fn) => this.listen(channels, fn),
+      unlisten: (channels, fn) => this.unlisten(channels, fn),
+      forget: (q) => this.queues.delete(q),
+    }
   }
 
   /** Connects to url (redis://host:port/db). Bad URL or unreachable Redis rejects here. */
@@ -49,6 +77,19 @@ export class RedisQueues {
     const opts = typeof target === "string" ? (options ?? {}) : target
     const ns = opts.namespace ?? ""
     if (/[{}]/.test(ns)) throw new Error(`redisq: namespace ${JSON.stringify(ns)} must not contain '{' or '}'`)
+    const every = opts.instanceReports
+    if (every !== undefined && !(every >= 1000 && every <= 60_000)) {
+      throw new Error(`redisq: instance report interval ${every} ms must be from 1_000 to 60_000`)
+    }
+    const onError = opts.onError ?? ((error: Error) => console.error("redisq:", error))
+    const report: Report = (error) => onError(error instanceof Error ? error : new Error(String(error)))
+    const start = (qs: RedisQueues): RedisQueues => {
+      if (every !== undefined) {
+        const stop = new AbortController()
+        qs.reports = { stop, done: reportInstances(qs, every, { signal: stop.signal }).catch(report) }
+      }
+      return qs
+    }
 
     if (typeof target !== "string") {
       const client = target.client
@@ -71,12 +112,12 @@ export class RedisQueues {
       }
       const o = client.options ?? {}
       const addr = o.url ? urlAddr(o.url) : socketAddr(o.socket as { host?: string; port?: number; path?: string } | undefined)
-      return new RedisQueues(client, sub, false, ns, addr.addr, o.database ?? addr.db)
+      return start(new RedisQueues(client, sub, false, ns, addr.addr, o.database ?? addr.db, report))
     }
 
     const at = urlAddr(target)
-    const client = ownClient(target)
-    const sub = ownClient(target)
+    const client = ownClient(target, report)
+    const sub = ownClient(target, report)
     try {
       await client.connect()
       await sub.connect()
@@ -85,7 +126,7 @@ export class RedisQueues {
       sub.destroy()
       throw error
     }
-    return new RedisQueues(client, sub, true, ns, at.addr, at.db)
+    return start(new RedisQueues(client, sub, true, ns, at.addr, at.db, report))
   }
 
   /** FIFO queue `name`. Resolves once its wake channel is subscribed (the sweep then sees this owner present). */
@@ -115,11 +156,104 @@ export class RedisQueues {
     }
     this.timer ??= setInterval(() => {
       for (const q of this.queues) {
-        q.tick().catch(report)
-        q.nudge().catch(report)
+        q.tick().catch(this.report)
+        q.nudge().catch(this.report)
+        q.sweepOutcomes().catch(this.report)
       }
     }, 1000)
     return q
+  }
+
+  /**
+   * Routes channels to fn on the one subscriber: SUBSCRIBE (literal, never
+   * PSUBSCRIBE) for a channel no queue object listens to yet. Resolves once
+   * every channel is subscribed.
+   */
+  private listen(channels: readonly string[], fn: Listener): Promise<void> {
+    const fresh: string[] = []
+    for (const ch of channels) {
+      let r = this.routes.get(ch)
+      if (!r) {
+        r = { fns: new Set(), ready: Promise.resolve() }
+        this.routes.set(ch, r)
+        fresh.push(ch)
+      }
+      r.fns.add(fn)
+    }
+    if (fresh.length > 0) {
+      const ready = this.sub.SUBSCRIBE(fresh, this.dispatch)
+      for (const ch of fresh) this.routes.get(ch)!.ready = ready
+      ready.catch(() => {
+        // not subscribed: the next listen of the channel tries again
+        for (const ch of fresh) if (this.routes.get(ch)?.ready === ready) this.routes.delete(ch)
+      })
+    }
+    return Promise.all(channels.map((ch) => this.routes.get(ch)?.ready)).then(() => {})
+  }
+
+  /** Stops routing channels to fn; UNSUBSCRIBEs a channel left with no listener. */
+  private unlisten(channels: readonly string[], fn: Listener): Promise<void> {
+    const gone: string[] = []
+    for (const ch of channels) {
+      const r = this.routes.get(ch)
+      if (!r?.fns.delete(fn) || r.fns.size > 0) continue
+      this.routes.delete(ch)
+      gone.push(ch)
+    }
+    return gone.length > 0 ? this.sub.UNSUBSCRIBE(gone, this.dispatch) : Promise.resolve()
+  }
+
+  private readonly dispatch = (message: string, channel: string): void => {
+    for (const fn of [...(this.routes.get(channel)?.fns ?? [])]) {
+      try {
+        fn(message, channel)
+      } catch (error) {
+        this.report(error) // a throwing listener must not kill the pub/sub reader
+      }
+    }
+  }
+
+  // ---- Instance Records (Go instances.go, spec 8)
+
+  private instancesKey(): string {
+    return this.prefix + "{instances}"
+  }
+
+  /** Writes r (snake_case, Go key order) and its report time from the Redis clock; prunes stale records. */
+  async reportInstance(r: InstanceRecord, signal?: AbortSignal): Promise<void> {
+    if (r.id === "") throw new Error("redisq: instance record needs a non-empty ID")
+    const k = this.instancesKey()
+    await run(this.client, "reportInstance", [k, k + ":beats"], [r.id, encodeInstanceRecord(r)], { abortSignal: signal })
+  }
+
+  async removeInstance(id: string, signal?: AbortSignal): Promise<void> {
+    const k = this.instancesKey()
+    await multi(this.client, [["HDEL", k, id], ["ZREM", k + ":beats", id]], signal)
+  }
+
+  /**
+   * Every record reported in the last 5 minutes, oldest report first, with
+   * beatAt and lost from the Redis clock (spec 8.5). Writes nothing.
+   */
+  async instances(signal?: AbortSignal): Promise<InstanceRecord[]> {
+    const k = this.instancesKey()
+    const [time, beats, recs] = await multi(this.client, [["TIME"], ["ZRANGE", k + ":beats", "0", "-1", "WITHSCORES"], ["HGETALL", k]], signal)
+    const [sec, usec] = time as [string, string]
+    const now = Number(sec) * 1000 + Math.floor(Number(usec) / 1000)
+    const byId = fields(recs)
+    const out: InstanceRecord[] = []
+    for (const [id, beat] of scored(beats)) {
+      const raw = byId.get(id)
+      if (raw === undefined || beat < now - pruneAfter) continue // removed or pruned between writes, or due for pruning
+      let r: InstanceRecord
+      try {
+        r = decodeInstanceRecord(raw)
+      } catch {
+        continue
+      }
+      out.push({ ...r, id, beatAt: beat, lost: beat < now - 3 * r.intervalMs })
+    }
+    return out
   }
 
   /**
@@ -139,6 +273,10 @@ export class RedisQueues {
     const conns = this.own ? [this.sub, this.client] : [this.sub]
     const work = (async () => {
       const results = await Promise.allSettled([...this.queues].map((q) => q.close()))
+      if (this.reports) {
+        this.reports.stop.abort() // the reporter removes the record
+        await this.reports.done
+      }
       await Promise.all(conns.map((c) => c.close()))
       return results
     })()
@@ -160,7 +298,7 @@ export class RedisQueues {
 }
 
 /** A client of ours: a failed first connect rejects (Go: one dial), later drops reconnect with backoff up to 512 ms. */
-function ownClient(url: string): Client {
+function ownClient(url: string, report: Report): Client {
   let up = false
   const c: Client = createClient({
     url,
@@ -172,6 +310,24 @@ function ownClient(url: string): Client {
     up = true
   })
   return c
+}
+
+/** ZRANGE WITHSCORES reply as [member, score]: RESP3 pairs or RESP2 flat. */
+function scored(reply: unknown): Array<[string, number]> {
+  const a = reply as unknown[]
+  if (Array.isArray(a[0])) return (a as Array<[unknown, unknown]>).map(([m, s]) => [String(m), Number(s)])
+  const out: Array<[string, number]> = []
+  for (let i = 0; i + 1 < a.length; i += 2) out.push([String(a[i]), Number(a[i + 1])])
+  return out
+}
+
+/** HGETALL reply as a Map: RESP3 map (object or Map) or RESP2 flat array. */
+function fields(reply: unknown): Map<string, string> {
+  if (reply instanceof Map) return new Map([...reply].map(([k, v]) => [String(k), String(v)]))
+  if (!Array.isArray(reply)) return new Map(Object.entries(reply as object).map(([k, v]) => [k, String(v)]))
+  const out = new Map<string, string>()
+  for (let i = 0; i + 1 < reply.length; i += 2) out.set(String(reply[i]), String(reply[i + 1]))
+  return out
 }
 
 /** Go redis.ParseURL Addr and DB: host:port (defaults localhost:6379), db from the path. */

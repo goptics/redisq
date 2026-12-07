@@ -30,7 +30,7 @@ export async function run(
   name: ScriptName,
   keys: readonly string[],
   args: readonly Arg[],
-  options?: { timeout?: number; rejectInFlight?: boolean },
+  options?: { timeout?: number; rejectInFlight?: boolean; abortSignal?: AbortSignal },
 ): Promise<unknown> {
   const tail = [String(keys.length), ...keys, ...args.map(String)]
   try {
@@ -41,8 +41,12 @@ export async function run(
   }
 }
 
-/** The one error sink of background work (sweep, nudge, wake, subscribe). */
-export function report(error: unknown): void {
-  // ponytail: console only; an error stream option on RedisQueues when someone needs it
-  console.error("redisq:", error)
+/** Runs cmds in one MULTI; resolves their replies. signal rejects it while unsent. */
+export function multi(client: Client, cmds: readonly string[][], signal?: AbortSignal): Promise<unknown[]> {
+  const m = (signal ? client.withAbortSignal(signal) : client).multi()
+  for (const c of cmds) m.addCommand(c)
+  return m.exec() as Promise<unknown[]>
 }
+
+/** An error sink: RedisQueues `onError`. */
+export type Report = (error: unknown) => void

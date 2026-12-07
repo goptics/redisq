@@ -1,7 +1,21 @@
 import { after, describe, test } from "node:test"
 import { strict as assert } from "node:assert"
 import { createClient } from "@redis/client"
-import { Worker, serializeJob, type IPersistentQueue } from "@goptics/varmq"
+import {
+  JobCancelledError,
+  JobEndedError,
+  ProducerErrQueue,
+  ProducerResultQueue,
+  ResultWorker,
+  Worker,
+  getInstanceId,
+  openResultJob,
+  serializeJob,
+  setInstanceId,
+  type IPersistentQueue,
+  type JobOutcome,
+  type JobState,
+} from "@goptics/varmq"
 import { persistentContract } from "@goptics/varmq/testing"
 import { RedisQueues, type RedisQueue } from "../src/index.ts"
 import { run, type Client } from "../src/script.ts"
@@ -28,6 +42,19 @@ async function until<T>(fn: () => Promise<T | null>, ms = 15_000): Promise<T> {
   }
 }
 
+/** Subscribers of channel (PUBSUB NUMSUB; RESP3 map or RESP2 pairs). */
+async function numsub(channel: string): Promise<number> {
+  const r = (await raw.sendCommand(["PUBSUB", "NUMSUB", channel])) as unknown
+  return Number(Array.isArray(r) ? r[1] : (r as Record<string, unknown>)[channel])
+}
+
+/** Resolves the first outcome of id. */
+function outcome(q: RedisQueue, id: string): Promise<JobOutcome> {
+  return new Promise((resolve) => q.watchOutcome(id, resolve))
+}
+
+const keep = { completedRetention: { most: 100, age: 3_600_000 } }
+
 /** Requeues every pending item, as a lapsed visibility timeout does (Go RequeueNackedItems with vt 0). */
 async function redeliver(q: RedisQueue, ackId: string): Promise<boolean> {
   const base = q.queueId()
@@ -50,6 +77,8 @@ for (const kind of ["fifo", "prio"] as const) {
       dequeue: () => q.dequeue(),
       acknowledge: (a) => (refuseAcks ? Promise.resolve(false) : q.acknowledge(a)),
       reject: (a, r) => (refuseRejects ? Promise.resolve(false) : q.reject(a, r)),
+      acknowledgeResult: (a, r) => (refuseAcks ? Promise.resolve(false) : q.acknowledgeResult(a, r)),
+      acknowledgeCancelled: (a, r) => (refuseRejects ? Promise.resolve(false) : q.acknowledgeCancelled(a, r)),
       len: () => q.len(),
       purge: () => q.purge(),
       close: () => q.close(),
@@ -300,6 +329,393 @@ describe("redisq adapter", () => {
     } finally {
       await qs.close()
       await producer.close()
+    }
+  })
+})
+
+describe("redisq results, outcomes, cancel, pause, inspection, instances", () => {
+  test("acknowledgeResult keeps the result raw; outcomes and records carry it decoded", async () => {
+    const qs = await RedisQueues.connect(url, { namespace: ns() })
+    try {
+      const q = await qs.queue("res", keep)
+      const got: JobOutcome[] = []
+      q.watchOutcome("r1", (o) => got.push(o))
+      assert.equal(await q.enqueue(serializeJob("r1", 1), "r1"), true)
+      const it = await q.dequeue()
+      assert.equal(await q.acknowledgeResult(it!.ackId, "not json"), false)
+      const big = '{"n":9007199254740993,"s":"<&>"}'
+      assert.equal(await q.acknowledgeResult(it!.ackId, big), true)
+      await until(async () => (got.length > 0 ? true : null))
+      assert.deepEqual(got, [{ id: "r1", state: "completed", result: JSON.parse(big) }])
+      const rec = (await raw.sendCommand(["HGET", q.queueId() + ":jobs", "r1"])) as string
+      assert.ok(rec.includes(',"result":' + big), rec) // bytes as given, never re-encoded
+      assert.deepEqual((await outcome(q, "r1")).result, JSON.parse(big), "a watch after the end reads the record")
+
+      await q.enqueue(serializeJob("r2", 2), "r2")
+      const it2 = await q.dequeue()
+      assert.equal(await q.acknowledgeResult(it2!.ackId, "null"), true)
+      const o2 = await outcome(q, "r2")
+      assert.ok("result" in o2 && o2.result === null, "null is a real result")
+      const done = await q.jobs("completed", 0, 10)
+      assert.deepEqual(done.map((j) => [j.id, j.payload, j.result]), [["r2", 2, null], ["r1", 1, JSON.parse(big)]])
+      assert.equal(done[1]!.resultSize, JSON.stringify(JSON.parse(big)).length)
+      assert.equal(done[1]!.attempts, 1)
+      assert.ok(done[1]!.finishedAt! > 0 && done[1]!.enqueuedAt! > 0)
+    } finally {
+      await qs.close()
+    }
+  })
+
+  test("subscribeOutcome takes only published outcomes until catchUp; cancel unsubscribes", async () => {
+    const qs = await RedisQueues.connect(url, { namespace: ns() })
+    try {
+      const q = await qs.queue("sub", keep)
+      await q.enqueue(serializeJob("s1", 1), "s1")
+      assert.equal(await q.acknowledge((await q.dequeue())!.ackId), true)
+      const seen: JobOutcome[] = []
+      const s = q.subscribeOutcome("s1", (o) => seen.push(o))
+      await sleep(1_300) // a sweep passes: an early watch takes no record
+      assert.equal(seen.length, 0)
+      s.catchUp()
+      await until(async () => (seen.length > 0 ? true : null))
+      assert.deepEqual(seen, [{ id: "s1", state: "completed" }])
+
+      const failed: JobOutcome[] = []
+      q.subscribeOutcome("s2", (o) => failed.push(o)) // no catchUp: the message still reaches it
+      await q.enqueue(serializeJob("s2", 2), "s2")
+      assert.equal(await q.reject((await q.dequeue())!.ackId, "boom"), true)
+      await until(async () => (failed.length > 0 ? true : null))
+      assert.deepEqual(failed, [{ id: "s2", state: "failed", error: "boom" }])
+
+      const ch = q.queueId() + ":done:s3"
+      const stop = q.watchOutcome("s3", () => assert.fail("a cancelled watch was called"))
+      await until(async () => ((await numsub(ch)) === 1 ? true : null))
+      stop()
+      await until(async () => ((await numsub(ch)) === 0 ? true : null))
+      await q.enqueue(serializeJob("s3", 3), "s3")
+      assert.equal(await q.acknowledge((await q.dequeue())!.ackId), true)
+      await sleep(200)
+    } finally {
+      await qs.close()
+    }
+  })
+
+  test("the sweep catches up an outcome whose message was lost", async () => {
+    const qs = await RedisQueues.connect(url, { namespace: ns() })
+    try {
+      const q = await qs.queue("lost")
+      const got = outcome(q, "l1")
+      await until(async () => ((await numsub(q.queueId() + ":done:l1")) === 1 ? true : null))
+      // a record with no message, as after a reconnect
+      await raw.sendCommand(["HSET", q.queueId() + ":jobs", "l1", '{"id":"l1","state":"failed","item":null,"attempts":1,"errors":[{"attempt":1,"at":1,"error":"lost"}]}'])
+      assert.deepEqual(await got, { id: "l1", state: "failed", error: "lost" })
+    } finally {
+      await qs.close()
+    }
+  })
+
+  test("cancelJob drops a waiting job at pop; an ended one rejects JobEndedError; listing", async () => {
+    const qs = await RedisQueues.connect(url, { namespace: ns() })
+    try {
+      const q = await qs.queue("cx")
+      for (const id of ["w1", "w2", "w3", "w4"]) assert.equal(await q.enqueue(serializeJob(id, id), id), true)
+      const dropped = outcome(q, "w1")
+      for (const id of ["w1", "w3", "w4"]) await q.cancelJob(id)
+      const it = await q.dequeue()
+      assert.equal(JSON.parse(it!.payload).id, "w2")
+      assert.deepEqual(await dropped, { id: "w1", state: "cancelled", error: "cancelled" })
+      assert.equal(await q.reject(it!.ackId, "bad"), true)
+      await assert.rejects(q.cancelJob("w2"), JobEndedError)
+      await assert.rejects(q.cancelJob(""))
+      assert.equal(await q.dequeue(), null, "w3, w4 dropped too")
+
+      const cancelled = await q.jobs("cancelled", 0, 10)
+      assert.deepEqual(cancelled.map((j) => [j.id, j.state, j.payload, j.errors]), [["w4", "cancelled", "w4", undefined], ["w3", "cancelled", "w3", undefined], ["w1", "cancelled", "w1", undefined]])
+      assert.deepEqual((await q.jobs("cancelled", 1, 1)).map((j) => j.id), ["w3"], "the page is taken after the filter")
+      assert.deepEqual((await q.jobs("failed", 0, 10)).map((j) => j.id), ["w4", "w3", "w2", "w1"])
+      assert.deepEqual(await q.jobs("waiting", 0, 10), [])
+      await assert.rejects(q.jobs("bogus" as JobState, 0, 1))
+      const st = await q.queueStats()
+      assert.deepEqual(st, { counts: { pending: 0, processing: 0, completed: 0, failed: 4 }, totals: { submitted: 4, completed: 0, failed: 1 }, paused: false })
+    } finally {
+      await qs.close()
+    }
+  })
+
+  test("pending and processing pages, as Go Jobs", async () => {
+    const qs = await RedisQueues.connect(url, { namespace: ns() })
+    try {
+      const p = await qs.priorityQueue("pp")
+      await p.enqueueWithPriority(serializeJob("a", { x: 1 }), 2, "")
+      await p.enqueueWithPriority(serializeJob("b", "two"), 1, "")
+      await p.enqueueWithPriority("plain text", 3, "")
+      const pend = await p.jobs("pending", 0, 10)
+      assert.deepEqual(pend.map((j) => [j.id, j.state, j.payload, j.attempts, j.startedAt]), [["b", "pending", "two", 0, undefined], ["a", "pending", { x: 1 }, 0, undefined], ["", "pending", "plain text", 0, undefined]])
+      assert.ok(pend[0]!.enqueuedAt! > 0)
+      const it = await p.dequeue()
+      const proc = await p.jobs("processing", 0, 10)
+      assert.equal(proc.length, 1)
+      assert.deepEqual([proc[0]!.id, proc[0]!.payload, proc[0]!.attempts], ["b", "two", 1])
+      assert.ok(proc[0]!.startedAt! > 0)
+      assert.equal(await p.acknowledge(it!.ackId), true)
+      assert.deepEqual(await p.jobs("pending", 0, 0), [])
+    } finally {
+      await qs.close()
+    }
+  })
+
+  test("onCancel: live marks reach it, stale messages do not; acknowledgeCancelled settles cancelled", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n })
+    const peer = await RedisQueues.connect(url, { namespace: n })
+    try {
+      const q = await qs.queue("oc")
+      const pq = await peer.queue("oc")
+      const heard: string[] = []
+      const stop = q.onCancel((id) => heard.push(id))
+      await raw.sendCommand(["PUBLISH", q.queueId() + ":control", "cancel:nomark"]) // no mark: stale
+      await pq.enqueue(serializeJob("j1", 1), "j1")
+      const it = await q.dequeue()
+      const ended = outcome(pq, "j1")
+      await pq.cancelJob("j1")
+      await until(async () => (heard.length > 0 ? true : null))
+      await sleep(100)
+      assert.deepEqual(heard, ["j1"])
+      assert.equal(await q.acknowledgeCancelled(it!.ackId, "stopped"), true)
+      assert.deepEqual(await ended, { id: "j1", state: "cancelled", error: "stopped" })
+      const [j] = await pq.jobs("cancelled", 0, 1)
+      assert.deepEqual([j!.id, j!.errors![0]!.error], ["j1", "stopped"])
+      assert.deepEqual((await pq.queueStats()).totals, { submitted: 1, completed: 0, failed: 1 })
+      assert.equal(await raw.sendCommand(["ZSCORE", q.queueId() + ":cancelled", "j1"]), null, "the finish drops the mark")
+      stop()
+      await pq.cancelJob("other")
+      await sleep(200)
+      assert.deepEqual(heard, ["j1"])
+    } finally {
+      await qs.close()
+      await peer.close()
+    }
+  })
+
+  test("pause and resume reach every consumer; the sweep catches a lost message", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n })
+    const peer = await RedisQueues.connect(url, { namespace: n })
+    try {
+      const a = await qs.queue("pz")
+      const b = await peer.queue("pz")
+      const seen: boolean[] = []
+      b.onPauseChange((p) => seen.push(p))
+      await a.pause()
+      await a.pause()
+      assert.equal(a.paused(), true)
+      await until(async () => (b.paused() ? true : null), 1_000)
+      await a.enqueue(serializeJob("x", 1), "")
+      assert.equal(await b.dequeue(), null)
+      assert.deepEqual(await b.dequeueBatchWithAckIds(4), { items: [], remaining: 0 })
+      const st = await b.queueStats()
+      assert.equal(st.paused, true)
+      assert.ok(st.pausedAt! > 0)
+      await a.resume()
+      await until(async () => (b.paused() ? null : true), 1_000)
+      await until(async () => (seen.length === 2 ? true : null))
+      assert.deepEqual(seen, [true, false])
+      assert.ok(await b.dequeue())
+
+      // no message: the once-a-second sweep reads :paused
+      await raw.sendCommand(["SET", a.queueId() + ":paused", "x"])
+      await until(async () => (b.paused() ? true : null), 2_500)
+      assert.equal((await b.queueStats()).pausedAt, undefined, "not an integer: no pausedAt")
+      await raw.sendCommand(["DEL", a.queueId() + ":paused"])
+      await until(async () => (b.paused() ? null : true), 2_500)
+      // a forged paused: message only re-reads the key
+      await raw.sendCommand(["PUBLISH", a.queueId() + ":control", "paused:1"])
+      await sleep(200)
+      assert.equal(b.paused(), false)
+    } finally {
+      await qs.close()
+      await peer.close()
+    }
+  })
+
+  test("two objects of one queue: closing one keeps the other's pause, cancel and outcome", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n })
+    const peer = await RedisQueues.connect(url, { namespace: n })
+    try {
+      const a = await qs.queue("two")
+      const b = await qs.queue("two")
+      const outs: JobOutcome[] = []
+      a.watchOutcome("t1", () => {})
+      b.watchOutcome("t1", (o) => outs.push(o))
+      const cancels: string[] = []
+      a.onCancel(() => {})
+      b.onCancel((id) => cancels.push(id))
+      await a.close()
+      const pq = await peer.queue("two")
+      await pq.pause()
+      await until(async () => (b.paused() ? true : null), 1_000)
+      await pq.enqueue(serializeJob("t1", 1), "t1")
+      await pq.cancelJob("t1")
+      await until(async () => (cancels.length > 0 ? true : null))
+      await pq.resume()
+      await until(async () => (b.paused() ? null : true), 1_000)
+      assert.equal(await pq.dequeue(), null, "dropped at pop")
+      await until(async () => (outs.length > 0 ? true : null))
+      assert.deepEqual(outs, [{ id: "t1", state: "cancelled", error: "cancelled" }])
+    } finally {
+      await qs.close()
+      await peer.close()
+    }
+  })
+
+  test("a ResultWorker's result reaches a RemoteJob and openResultJob through Redis", async () => {
+    const n = ns()
+    const consumer = await RedisQueues.connect(url, { namespace: n })
+    const producer = await RedisQueues.connect(url, { namespace: n })
+    const worker = new ResultWorker<number, { doubled: number }>((job) => ({ doubled: job.data * 2 }), 2)
+    try {
+      worker.withQueue(await consumer.queue("rw", keep))
+      const pq = await producer.queue("rw", keep)
+      const job = await new ProducerResultQueue<number, { doubled: number }>(pq).add(21, { jobId: "r1" })
+      assert.deepEqual(await job!.result(), { doubled: 42 })
+      const again = openResultJob<{ doubled: number }>(pq, "r1")
+      assert.deepEqual(await again.result(), { doubled: 42 }, "read from the record")
+    } finally {
+      await worker.stopAndWait()
+      await consumer.close()
+      await producer.close()
+    }
+  })
+
+  test("a running job is cancelled through job.signal", async () => {
+    const n = ns()
+    const consumer = await RedisQueues.connect(url, { namespace: n })
+    const producer = await RedisQueues.connect(url, { namespace: n })
+    let started = (): void => {}
+    const running = new Promise<void>((resolve) => (started = resolve))
+    const worker = new Worker<string>(async (job) => {
+      started()
+      await new Promise((_, reject) => job.signal.addEventListener("abort", () => reject(new JobCancelledError())))
+    }, 1)
+    try {
+      worker.withQueue(await consumer.queue("cz"))
+      const pq = await producer.queue("cz")
+      const job = await new ProducerErrQueue<string>(pq).add("work", { jobId: "c1" })
+      await running
+      await job!.cancel()
+      assert.ok((await job!.err()) instanceof JobCancelledError)
+      const [rec] = await pq.jobs("cancelled", 0, 1)
+      assert.equal(rec!.id, "c1")
+      assert.deepEqual((await pq.queueStats()).totals, { submitted: 1, completed: 0, failed: 1 })
+    } finally {
+      await worker.stopAndWait()
+      await consumer.close()
+      await producer.close()
+    }
+  })
+
+  test("pause and resume through the core facade; no pops while paused", async () => {
+    const n = ns()
+    const consumer = await RedisQueues.connect(url, { namespace: n })
+    const producer = await RedisQueues.connect(url, { namespace: n })
+    const seen: number[] = []
+    const worker = new Worker<number>(async (job) => {
+      seen.push(job.data)
+    }, 2)
+    try {
+      const cq = await consumer.queue("pf")
+      let pops = 0
+      const pop1 = cq.dequeue.bind(cq)
+      const popN = cq.dequeueBatchWithAckIds.bind(cq)
+      cq.dequeue = () => (pops++, pop1())
+      cq.dequeueBatchWithAckIds = (max) => (pops++, popN(max))
+      const facade = worker.withQueue(cq)
+      await facade.pause()
+      const pq = await producer.queue("pf")
+      await until(async () => (pq.paused() ? true : null), 2_000)
+      for (let i = 0; i < 3; i++) await pq.enqueue(serializeJob(`p${i}`, i), "")
+      await sleep(300)
+      const before = pops
+      await sleep(1_500)
+      assert.ok(pops - before <= 1, `${pops - before} pops while paused`)
+      assert.deepEqual(seen, [])
+      await pq.resume() // another process's resume wakes this worker
+      await until(async () => (seen.length === 3 ? true : null), 5_000)
+    } finally {
+      await worker.stopAndWait()
+      await consumer.close()
+      await producer.close()
+    }
+  })
+
+  test("instance records: report, list (Redis clock), remove on close", async () => {
+    const n = ns()
+    const prev = getInstanceId()
+    const id = "ts-" + randText().slice(0, 8)
+    const name = "inst-" + randText().slice(0, 8)
+    setInstanceId(id)
+    await assert.rejects(RedisQueues.connect(url, { namespace: n, instanceReports: 500 }))
+    const qs = await RedisQueues.connect(url, { namespace: n, instanceReports: 1_000 })
+    setInstanceId(prev)
+    const peer = await RedisQueues.connect(url, { namespace: n })
+    const worker = new Worker<number>(() => {}, { name, concurrency: 3 })
+    try {
+      const q = await qs.queue("iq")
+      worker.withQueue(q)
+      const r = await until(async () => (await peer.instances()).find((r) => r.id === id && r.workers.some((w) => w.name === name && w.queueIds.length > 0)) ?? null)
+      assert.equal(r.lost, false)
+      assert.equal(r.intervalMs, 1_000)
+      assert.ok(r.beatAt! > 0)
+      const w = r.workers.find((w) => w.name === name)!
+      assert.equal(w.concurrency, 3)
+      assert.deepEqual(w.queueIds, [q.queueId()])
+      const k = `redisq:${n}:{instances}`
+      const stored = (await raw.sendCommand(["HGET", k, id])) as string
+      assert.ok(stored.startsWith(`{"id":"${id}","host":`) && stored.includes('"interval_ms":1000') && !stored.includes("beat_at"), stored)
+      await assert.rejects(peer.reportInstance({ ...r, id: "" }))
+
+      // lost after 3 intervals; skipped past the 5 min prune age
+      const [sec] = (await raw.sendCommand(["TIME"])) as [string]
+      const now = Number(sec) * 1000
+      await raw.sendCommand(["HSET", k, "ghost", stored.replace(id, "ghost"), "old", stored.replace(id, "old")])
+      await raw.sendCommand(["ZADD", k + ":beats", String(now - 10_000), "ghost", String(now - 400_000), "old"])
+      const all = await peer.instances()
+      assert.equal(all.find((r) => r.id === "ghost")?.lost, true)
+      assert.equal(all.find((r) => r.id === "old"), undefined)
+
+      await worker.stopAndWait()
+      await qs.close()
+      assert.equal((await peer.instances()).find((r) => r.id === id), undefined, "close removes the record")
+      await peer.removeInstance("ghost")
+      assert.equal((await peer.instances()).find((r) => r.id === "ghost"), undefined)
+    } finally {
+      await worker.stopAndWait()
+      await qs.close()
+      await peer.close()
+    }
+  })
+
+  test("onError gets background errors", async () => {
+    const n = ns()
+    const errors: Error[] = []
+    const qs = await RedisQueues.connect(url, { namespace: n, onError: (e) => errors.push(e) })
+    const peer = await RedisQueues.connect(url, { namespace: n })
+    try {
+      const q = await qs.queue("err")
+      q.subscribe(() => {
+        throw new Error("listener boom")
+      })
+      q.watchOutcome("e1", () => {
+        throw new Error("watch boom")
+      })
+      const pq = await peer.queue("err")
+      await pq.enqueue(serializeJob("e1", 1), "e1")
+      assert.equal(await pq.acknowledge((await pq.dequeue())!.ackId), true)
+      await until(async () => (errors.some((e) => e.message === "watch boom") && errors.some((e) => e.message === "listener boom") ? true : null))
+    } finally {
+      await qs.close()
+      await peer.close()
     }
   })
 })
