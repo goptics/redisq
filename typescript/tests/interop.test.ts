@@ -471,7 +471,9 @@ describe("Go interop", { timeout: 300_000 }, () => {
 
 // Spec drift (design 6.6): spec/ is varmq's spec/redis-storage.md at the
 // commit spec/version.json pins. Needs a varmq checkout holding that commit:
-// VARMQ_DIR, else <repo>/.varmq; skipped without one.
+// VARMQ_DIR, else <repo>/.varmq; skipped without one, but REQUIRE_SPEC_CHECK=1
+// makes that absence a failure (release CI setup, so the check cannot silently
+// not run).
 describe("vendored spec", () => {
   const spec = fileURLToPath(new URL("../../spec/", import.meta.url))
   const { varmq_commit: commit } = JSON.parse(readFileSync(spec + "version.json", "utf8")) as { varmq_commit: string }
@@ -484,7 +486,13 @@ describe("vendored spec", () => {
     // not a git checkout, or commit absent (shallow clone, unpushed)
   }
 
-  test("spec/redis-storage.md equals varmq's at the pinned commit", { skip: has ? false : `no varmq checkout with ${commit} (VARMQ_DIR)` }, () => {
-    assert.ok(git("show", `${commit}:spec/redis-storage.md`).equals(readFileSync(spec + "redis-storage.md")), "vendored spec drifted: re-copy it")
-  })
+  const requireSpec = process.env.REQUIRE_SPEC_CHECK === "1"
+  test(
+    "spec/redis-storage.md equals varmq's at the pinned commit",
+    { skip: has || requireSpec ? false : `no varmq checkout with ${commit} (VARMQ_DIR)` },
+    () => {
+      assert.ok(has, `REQUIRE_SPEC_CHECK=1: no varmq checkout with ${commit} at ${dir}`)
+      assert.ok(git("show", `${commit}:spec/redis-storage.md`).equals(readFileSync(spec + "redis-storage.md")), "vendored spec drifted: re-copy it")
+    },
+  )
 })
