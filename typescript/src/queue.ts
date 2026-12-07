@@ -165,7 +165,7 @@ export class RedisQueue
   // in call order (Go: two groups, so a plain push can pass one with an id).
   private readonly chain = new Group<Op>((batch) => this.runChain(batch), (o) => (o.op === "cancel" ? null : o.op))
   private readonly finishes = new Group<Finish>((batch) => (this.closed ? refused(batch) : this.settle(batch)))
-  /** @internal true once this process pops with heartbeats on: only queues where this process holds a heartbeat (it popped) or unsettled jobs count */
+  /** @internal true once this process pops with heartbeats on (it holds a heartbeat) */
   beating = false
   /** @internal counts for the event-loop lag check: it holds a heartbeat or unsettled jobs */
   get holdsHeartbeat(): boolean {
