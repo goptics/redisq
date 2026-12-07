@@ -1,6 +1,7 @@
 // Go <-> TS on one Redis (design doc 6.3): K key parity, A Go->TS, B TS->Go,
 // C Go owner gone -> TS picks up, F instance records, G Go pause/cancel ->
-// TS, outcomes both ways. Drives internal/tsinterop with `go run`.
+// TS, outcomes both ways, D Go workflow run across both, E plan hash, t:
+// golden bytes. Drives internal/tsinterop with `go run`.
 import { after, describe, test } from "node:test"
 import { strict as assert } from "node:assert"
 import { execFile, spawn } from "node:child_process"
@@ -10,11 +11,18 @@ import { createClient } from "@redis/client"
 import {
   JobCancelledError,
   ProducerErrQueue,
+  ProducerPriorityQueue,
+  ProducerQueue,
+  ResultWorker,
   Worker,
+  Workflow,
   getInstanceId,
   serializeJob,
   setInstanceId,
   type JobOutcome,
+  type TaskRecord,
+  type WorkflowPlan,
+  type WorkflowRecord,
 } from "@goptics/varmq"
 import { RedisQueues, type RedisQueue } from "../src/index.ts"
 import { randText } from "../src/queue.ts"
@@ -86,6 +94,21 @@ const p3 = `{"id":"p3","status":"Created","data":"three","enqueued_at":176510160
 const tricky = `{"id":"x1","status":"Created","data":{"bytes":"AAEC/w==","at":"2026-12-07T10:00:00.123456789Z","big":9007199254740993,"s":"<&>\\u2028"},"enqueued_at":1765101600000}`
 
 const ok = (v: boolean) => assert.equal(v, true)
+
+/** WorkflowRecord as Go's contract.WorkflowRecord marshals it (snake_case, omitempty). */
+function wire(r: WorkflowRecord): unknown {
+  const task = (t: TaskRecord): unknown => ({
+    name: t.name, state: t.state, deps: t.deps, queue_id: t.queueId, job_id: t.jobId, always: t.always, reason: t.reason,
+    result_size: t.resultSize, enqueued_at: t.enqueuedAt, started_at: t.startedAt, finished_at: t.finishedAt, undo: t.undo && task(t.undo),
+  })
+  return JSON.parse(JSON.stringify({ id: r.id, state: r.state, created_at: r.createdAt, finished_at: r.finishedAt, undo_on_cancel: r.undoOnCancel, tasks: r.tasks.map(task) }))
+}
+
+/** The envelope varmq writes for a workflow task (internal/tsinterop envelope). */
+function envelope(wf: string, task: string, undo: boolean, data: string): string {
+  const id = `wf:${wf}:${task}` + (undo ? ":undo" : "")
+  return `{"id":${JSON.stringify(id)},"status":"Created","data":${data},"enqueued_at":1765101600000,"wf":${JSON.stringify(wf)},"task":${JSON.stringify(task)}${undo ? ',"undo":true' : ""}}`
+}
 
 /** Scenario K on the TS side: internal/tsinterop ops, call for call. */
 async function ops(n: string): Promise<void> {
@@ -341,4 +364,105 @@ describe("Go interop", { timeout: 300_000 }, () => {
       await qs.close()
     }
   })
+  test("t:<task> and the other fields TS's Submit writes equal Go's, byte for byte", async () => {
+    const ng = ns()
+    const nt = ns()
+    const want = JSON.parse(await go("wfgolden", ng)) as Record<string, string>
+    const qs = await RedisQueues.connect(url, { namespace: nt })
+    try {
+      const store = await qs.workflowStore()
+      const a = await qs.queue("ga&<b>")
+      const p = await qs.priorityQueue("gp")
+      const u = await qs.priorityQueue("gu")
+      const tp = (name: string, q: RedisQueue, data: string, x: Partial<WorkflowPlan["tasks"][number]> = {}, undo?: [RedisQueue, string]) => ({
+        name, jobId: `wf:g1:${name}`, queueId: q.queueId(), queue: q, priority: 0, hasPriority: false, deps: [], always: false,
+        item: envelope("g1", name, false, data), ...x,
+        ...(undo ? { undo: { jobId: `wf:g1:${name}:undo`, queueId: undo[0].queueId(), queue: undo[0], item: envelope("g1", name, true, undo[1]) } } : {}),
+      })
+      await store.submit({
+        id: "g1", failFast: true, undoOnCancel: false, hash: "golden",
+        tasks: [
+          tp("a", a, '{"n":1}', {}, [u, '"undo-a"']),
+          tp("b", p, "[1,2]", { priority: 3, hasPriority: true, deps: ["a"], always: true }),
+          tp("c", a, '"c"', { deps: ["a", "b"] }, [a, '{"big":12345678901234567890}']),
+        ],
+      })
+      const got = Object.fromEntries(
+        Object.entries((await raw.HGETALL(`redisq:${nt}:wf:g1`)) as Record<string, string>)
+          .filter(([f]) => f !== "meta" && !f.startsWith("ea:"))
+          .map(([f, v]) => [f, v.replaceAll(`redisq:${nt}:`, `redisq:${ng}:`)]),
+      )
+      assert.ok(want["t:a"]!.includes("\\u0026\\u003cb\\u003e"), "Go escapes HTML in the key")
+      assert.ok(want["t:c"]!.endsWith('"item":' + envelope("g1", "c", true, '{"big":12345678901234567890}') + "}}"))
+      assert.deepEqual(got, want)
+    } finally {
+      await qs.close()
+    }
+  })
+
+  for (const mode of ["ok", "fail"] as const) {
+    test(`D: Go submits; TS runs t1, Go ${mode === "ok" ? "completes" : "fails"} t2${mode === "fail" ? ", TS runs the undo" : ""}; records agree`, async () => {
+      const n = ns()
+      const id = "d" + randText().slice(0, 6)
+      const qs = await RedisQueues.connect(url, { namespace: n })
+      const ran: string[] = []
+      const tasks = new ResultWorker<{ n: number }, { ts: number }>((job) => {
+        ran.push(job.id)
+        return { ts: job.data.n }
+      }, 2)
+      const undos = new Worker<unknown>(async (job) => void ran.push(job.id), 1)
+      try {
+        const store = await qs.workflowStore()
+        tasks.withQueue(await qs.queue("d1"))
+        const du = await qs.queue("du")
+        undos.withQueue(du)
+        const g = goStream("wfd", n, id, mode)
+        assert.deepEqual(JSON.parse(await g.line()), { submitted: true })
+        const fin = JSON.parse(await g.line())
+        await g.exited
+        assert.deepEqual(fin, { runnable: true, pushed: mode === "ok" ? null : [du.queueId()], ok: true })
+        const want = mode === "ok" ? "completed" : "compensated"
+        const r = await until(async () => {
+          const r = await store.record(id)
+          return r.state === want ? r : null
+        })
+        assert.deepEqual(ran, mode === "ok" ? [`wf:${id}:t1`] : [`wf:${id}:t1`, `wf:${id}:t1:undo`])
+        assert.equal(r.tasks[0]!.resultSize, Buffer.byteLength('{"ts":1}'))
+        if (mode === "fail") assert.equal(r.tasks[1]!.reason, "go boom")
+        assert.deepEqual(wire(r), JSON.parse(await go("wfrecord", n, id)))
+      } finally {
+        await tasks.stopAndWait()
+        await undos.stopAndWait()
+        await qs.close()
+      }
+    })
+  }
+
+  test("E: TS submits a plan, Go re-submits the same id and plan with map data: same hash", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n })
+    try {
+      const store = await qs.workflowStore()
+      const a = new ProducerQueue<unknown>(await qs.queue("ea"))
+      const b = new ProducerPriorityQueue<unknown>(await qs.priorityQueue("eb"))
+      const A = { z: 1, a: [1, "x", null, true], m: { k: "v<&>\u2028", "é": 2.5 } }
+      const B = "two"
+      const U = { undo: { n: -3 } }
+      const wf = new Workflow(store, { id: "e1" })
+      const ta = wf.add("a", a, A)
+      wf.add("b", b, B).after(ta).priority(2).undo(a, U)
+      await wf.submit()
+      const j = (v: unknown) => JSON.stringify(v)
+      assert.deepEqual(JSON.parse(await go("wfe", n, "e1", j(A), j(B), j(U))), { err: "", exists: false })
+      const other = JSON.parse(await go("wfe", n, "e1", j({ ...A, z: 2 }), j(B), j(U)))
+      assert.equal(other.exists, true, "other data: another plan")
+    } finally {
+      await qs.close()
+    }
+  })
+
+  // Known plan-hash gaps (design D9.2, spec 6.9): Go hashes json.Marshal(data).
+  test.skip("E xfail: Go struct data hashes in field declaration order, TS sorts keys", () => {})
+  test.skip("E xfail: -0 (Go writes -0, JSON.stringify writes 0)", () => {})
+  test.skip("E xfail: integers past 2^53 (a JS number rounds them)", () => {})
 })

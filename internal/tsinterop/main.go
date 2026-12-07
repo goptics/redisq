@@ -14,18 +14,27 @@
 //	tsinterop watch <ns> <name> <id>           WatchOutcome, print a ready line, then the outcome
 //	tsinterop instances <ns> <id> <queue id>   report instance id (worker go-w on queue id)
 //	                                           every 1s until Instances() lists 2 live, print them, exit without Close
+//	tsinterop wfgolden <ns>                    submit the golden plan g1, print wf:g1 fields but meta and ea:
+//	tsinterop wfd <ns> <id> <ok|fail>          submit plan D, print a line; then take t2 from d2,
+//	                                           Runnable, FinishTask (completed or failed), print it
+//	tsinterop wfrecord <ns> <id>               Record
+//	tsinterop wfe <ns> <id> <a> <b> <undo>     submit plan E (JSON data a, b, undo decoded to any), print the error
 //
 // REDIS_URL picks the server. Output: one JSON document on stdout.
 package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -52,6 +61,10 @@ func main() {
 	}
 	qs := redisq.New(url, redisq.WithNamespace(ns))
 	defer qs.Close()
+	if strings.HasPrefix(cmd, "wf") {
+		workflow(url, qs, cmd, ns, rest)
+		return
+	}
 	switch cmd {
 	case "ids":
 		var q interface {
@@ -185,6 +198,177 @@ func instances(url, ns, id, queueID string) {
 		if time.Now().After(end) {
 			fail(fmt.Errorf("instances: %d live after 15s", live))
 		}
+	}
+}
+
+// envelope is the job envelope varmq writes for task (undo: its undo), Go key order.
+func envelope(wf, task string, undo bool, data string) []byte {
+	id, u := "wf:"+wf+":"+task, ""
+	if undo {
+		id, u = id+":undo", `,"undo":true`
+	}
+	return fmt.Appendf(nil, `{"id":%q,"status":"Created","data":%s,"enqueued_at":1765101600000,"wf":%q,"task":%q%s}`, id, data, wf, task, u)
+}
+
+// planHash is a copy of varmq's planHash (workflow.go, spec 6.9): this
+// module needs only varmq/contract. data and undoData are json.Marshal bytes.
+func planHash(p contract.WorkflowPlan, data, undoData [][]byte) string {
+	h := sha256.New()
+	field := func(b []byte) {
+		h.Write(binary.AppendUvarint(nil, uint64(len(b))))
+		h.Write(b)
+	}
+	str := func(s string) { field([]byte(s)) }
+	flag := func(b bool) {
+		if b {
+			h.Write([]byte{1})
+		} else {
+			h.Write([]byte{0})
+		}
+	}
+	num := func(n int) { h.Write(binary.AppendVarint(nil, int64(n))) }
+	num(len(p.Tasks))
+	for i, tp := range p.Tasks {
+		str(tp.Name)
+		str(tp.QueueID)
+		flag(tp.HasPriority)
+		num(tp.Priority)
+		num(len(tp.Deps))
+		for _, d := range slices.Sorted(slices.Values(tp.Deps)) {
+			str(d)
+		}
+		flag(tp.Always)
+		flag(tp.Undo != nil)
+		if tp.Undo != nil {
+			str(tp.Undo.QueueID)
+			field(undoData[i])
+		}
+		field(data[i])
+	}
+	flag(p.FailFast)
+	flag(p.UndoOnCancel)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// task is a plan node for the wf commands: data and undo data are JSON.
+type task struct {
+	name     string
+	q        interface{ QueueID() string }
+	prio     int
+	hasPrio  bool
+	deps     []string
+	always   bool
+	undo     interface{ QueueID() string }
+	data     string
+	undoData string
+}
+
+// plan builds contract.WorkflowPlan with varmq's envelopes and hash.
+func plan(id string, failFast, undoOnCancel bool, ts ...task) contract.WorkflowPlan {
+	p := contract.WorkflowPlan{ID: id, FailFast: failFast, UndoOnCancel: undoOnCancel}
+	data, undoData := make([][]byte, len(ts)), make([][]byte, len(ts))
+	for i, t := range ts {
+		jid := "wf:" + id + ":" + t.name
+		tp := contract.TaskPlan{Name: t.name, JobID: jid, QueueID: t.q.QueueID(), Queue: t.q, Priority: t.prio,
+			HasPriority: t.hasPrio, Deps: t.deps, Always: t.always, Item: envelope(id, t.name, false, t.data)}
+		data[i] = remarshal(t.data)
+		if t.undo != nil {
+			tp.Undo = &contract.UndoPlan{JobID: jid + ":undo", QueueID: t.undo.QueueID(), Queue: t.undo, Item: envelope(id, t.name, true, t.undoData)}
+			undoData[i] = remarshal(t.undoData)
+		}
+		p.Tasks = append(p.Tasks, tp)
+	}
+	p.Hash = planHash(p, data, undoData)
+	return p
+}
+
+// remarshal is json.Marshal of JSON s decoded to any (objects as maps), as
+// varmq hashes a task's data.
+func remarshal(s string) []byte {
+	var v any
+	check(json.Unmarshal([]byte(s), &v))
+	b, err := json.Marshal(v)
+	check(err)
+	return b
+}
+
+// workflow runs the wf commands (scenarios D, E, golden t: bytes).
+func workflow(url string, qs redisq.Queues, cmd, ns string, rest []string) {
+	ctx := context.Background()
+	store, err := redisq.NewWorkflowStore(qs)
+	check(err)
+	defer store.Close()
+	switch cmd {
+	case "wfgolden":
+		a, p, u := qs.NewQueue("ga&<b>"), qs.NewPriorityQueue("gp"), qs.NewPriorityQueue("gu")
+		pl := plan("g1", true, false,
+			task{name: "a", q: a, undo: u, data: `{"n":1}`, undoData: `"undo-a"`},
+			task{name: "b", q: p, prio: 3, hasPrio: true, deps: []string{"a"}, always: true, data: `[1,2]`},
+			task{name: "c", q: a, deps: []string{"a", "b"}, data: `"c"`, undo: a, undoData: `{"big":12345678901234567890}`})
+		pl.Hash = "golden"
+		check(store.Submit(ctx, pl))
+		opts, err := redis.ParseURL(url)
+		check(err)
+		c := redis.NewClient(opts)
+		defer c.Close()
+		h, err := c.HGetAll(ctx, "redisq:"+ns+":wf:g1").Result()
+		check(err)
+		for f := range h {
+			if f == "meta" || strings.HasPrefix(f, "ea:") {
+				delete(h, f)
+			}
+		}
+		out(h)
+	case "wfd":
+		id := rest[0]
+		d1, d2, du := qs.NewQueue("d1"), qs.NewQueue("d2"), qs.NewQueue("du")
+		defer d1.Close()
+		defer du.Close()
+		check(store.Submit(ctx, plan(id, false, true,
+			task{name: "t1", q: d1, undo: du, data: `{"n":1}`, undoData: `{"undo":1}`},
+			task{name: "t2", q: d2, deps: []string{"t1"}, data: `{"n":2}`})))
+		out(map[string]bool{"submitted": true})
+		var raw any
+		var ack string
+		for end := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			var ok bool
+			if raw, ok, ack = d2.DequeueWithAckId(); ok {
+				break
+			}
+			if time.Now().After(end) {
+				fail(fmt.Errorf("wfd: no t2 in d2"))
+			}
+		}
+		var e struct {
+			Wf, Task string
+			Undo     bool
+		}
+		check(json.Unmarshal(raw.([]byte), &e))
+		run, err := store.Runnable(ctx, e.Wf, e.Task, e.Undo)
+		check(err)
+		end := contract.TaskEnd{Workflow: e.Wf, Task: e.Task, Outcome: contract.OutcomeCompleted, Result: []byte(`{"go":2}`)}
+		if rest[1] == "fail" {
+			end = contract.TaskEnd{Workflow: e.Wf, Task: e.Task, Outcome: contract.OutcomeFailed, Reason: "go boom"}
+		}
+		pushed, ok := store.FinishTask(d2.QueueID(), ack, end)
+		check(d2.Close())
+		out(map[string]any{"runnable": run, "pushed": pushed, "ok": ok})
+	case "wfrecord":
+		r, err := store.Record(ctx, rest[0])
+		check(err)
+		out(r)
+	case "wfe":
+		a, b := qs.NewQueue("ea"), qs.NewPriorityQueue("eb")
+		err := store.Submit(ctx, plan(rest[0], false, true,
+			task{name: "a", q: a, data: rest[1]},
+			task{name: "b", q: b, prio: 2, hasPrio: true, deps: []string{"a"}, undo: a, data: rest[2], undoData: rest[3]}))
+		msg := ""
+		if err != nil {
+			msg = err.Error()
+		}
+		out(map[string]any{"err": msg, "exists": errors.Is(err, contract.ErrWorkflowExists)})
+	default:
+		fail(fmt.Errorf("unknown command %q", cmd))
 	}
 }
 

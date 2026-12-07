@@ -2,15 +2,24 @@ import { after, describe, test } from "node:test"
 import { strict as assert } from "node:assert"
 import { createClient } from "@redis/client"
 import {
+  DepFailedError,
   JobCancelledError,
   JobEndedError,
+  NoResultError,
   ProducerErrQueue,
+  ProducerPriorityQueue,
+  ProducerQueue,
   ProducerResultQueue,
   ResultWorker,
   Worker,
   getInstanceId,
   openResultJob,
   serializeJob,
+  ScopeRegisteredError,
+  TaskContext,
+  Workflow,
+  WorkflowExistsError,
+  WorkflowNotFoundError,
   setInstanceId,
   type IPersistentQueue,
   type JobOutcome,
@@ -734,6 +743,237 @@ describe("redisq results, outcomes, cancel, pause, inspection, instances", () =>
     } finally {
       await qs.close()
       await peer.close()
+    }
+  })
+})
+
+describe("redisq workflow store", () => {
+  /** Task (and undo) states by name. */
+  const states = (r: { tasks: Array<{ name: string; state: string; undo?: { state: string } }> }) =>
+    Object.fromEntries(r.tasks.flatMap((t) => [[t.name, t.state], ...(t.undo ? [[t.name + ":undo", t.undo.state]] : [])]))
+
+  test("DAG across fifo and prio queues with Workers: results pass, record, counts, listing", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n })
+    const store = await qs.workflowStore()
+    const a = new ResultWorker<number, { n: number }>((job) => ({ n: job.data * 10 }), 2)
+    const b = new ResultWorker<string, string>(async (job) => {
+      const ctx = TaskContext.from(job)!
+      const got = await ctx.result<{ n: number }>("a")
+      return `${job.data}:${got.n}`
+    }, 2)
+    try {
+      await assert.rejects(qs.workflowStore(), ScopeRegisteredError, "one store per scope")
+      const sa = await qs.queue("a")
+      const qa = a.withQueue(sa)
+      const qb = b.withPriorityQueue(await qs.priorityQueue("b"))
+      const wf = new Workflow(store, { id: "dag" })
+      const ta = wf.add("a", qa, 4)
+      const tb = wf.add("b", qb, "b").after(ta).priority(1)
+      wf.add("c", qa, 5).after(ta, tb)
+      await wf.submit()
+      const r = await wf.wait()
+      assert.equal(r.state, "completed")
+      assert.deepEqual(states(r), { a: "completed", b: "completed", c: "completed" })
+      const [ra, rb, rc] = r.tasks
+      assert.deepEqual([ra!.queueId, ra!.jobId, ra!.deps, rb!.deps, rc!.deps], [sa.queueId(), "wf:dag:a", undefined, ["a"], ["a", "b"]])
+      assert.equal(rb!.resultSize, Buffer.byteLength(JSON.stringify("b:40")))
+      for (const t of r.tasks) assert.ok(t.enqueuedAt! > 0 && t.startedAt! >= t.enqueuedAt! && t.finishedAt! >= t.startedAt!, t.name)
+      assert.ok(r.finishedAt! >= r.createdAt)
+      assert.equal(await store.depResult("dag", "b"), JSON.stringify("b:40"))
+      await assert.rejects(store.depResult("nope", "b"), WorkflowNotFoundError)
+
+      // same id and plan: success; another plan: WorkflowExistsError
+      const again = new Workflow(store, { id: "dag" })
+      const ta2 = again.add("a", qa, 4)
+      const tb2 = again.add("b", qb, "b").after(ta2).priority(1)
+      again.add("c", qa, 5).after(ta2, tb2)
+      await again.submit()
+      const other = new Workflow(store, { id: "dag" })
+      other.add("a", qa, 5)
+      await assert.rejects(other.submit(), WorkflowExistsError)
+
+      const counts = await store.workflowCounts()
+      assert.deepEqual(counts, { running: 0, completed: 1, failed: 0, compensating: 0, compensated: 0, compensation_failed: 0, cancelled: 0 })
+      // a states ZSET that lost its entry heals on the next count
+      await raw.sendCommand(["ZREM", `redisq:${n}:wf:index:states`, "dag"])
+      assert.equal((await store.workflowCounts()).completed, 1)
+      assert.deepEqual((await store.workflows("", 0, 10)).map((w) => w.id), ["dag"])
+      assert.deepEqual((await store.workflows("failed", 0, 10)).length, 0)
+      assert.deepEqual((await store.workflowKeys("completed", 0, 10)).map((k) => [k.id, k.createdAt]), [["dag", r.createdAt]])
+      // the index trim drops an old entry whose hash is gone
+      await raw.sendCommand(["ZADD", `redisq:${n}:wf:index`, "1", "gone"])
+      await store.trimIndex()
+      assert.equal(await raw.sendCommand(["ZSCORE", `redisq:${n}:wf:index`, "gone"]), null)
+    } finally {
+      await a.stopAndWait()
+      await b.stopAndWait()
+      await qs.close()
+    }
+    // close unregistered it: the scope takes another
+    const qs2 = await RedisQueues.connect(url, { namespace: n })
+    await qs2.workflowStore()
+    await qs2.close()
+  })
+
+  test("failure with fail_fast compensates through undos; always tasks still run", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n })
+    const store = await qs.workflowStore()
+    const ran: string[] = []
+    const w = new Worker<string>(async (job) => {
+      ran.push(job.id)
+      if (job.data === "fail") throw new Error("boom")
+    }, 4)
+    try {
+      const q = w.withQueue(await qs.queue("f"))
+      const wf = new Workflow(store, { id: "ff", failFast: true })
+      const a = wf.add("a", q, "ok").undo(q, "undo-a")
+      const b = wf.add("b", q, "fail").after(a)
+      wf.add("c", q, "ok").after(b) // cancelled: b failed
+      wf.add("d", q, "ok").after(b).always()
+      await wf.submit()
+      const r = await wf.wait()
+      assert.equal(r.state, "compensated")
+      assert.deepEqual(states(r), { a: "completed", "a:undo": "completed", b: "failed", c: "cancelled", d: "completed" })
+      assert.equal(r.tasks[1]!.reason, "boom")
+      assert.ok(ran.includes("wf:ff:a:undo") && !ran.includes("wf:ff:c"))
+      await assert.rejects(store.depResult("ff", "b"), DepFailedError)
+      await assert.rejects(store.depResult("ff", "a"), NoResultError, "a Worker leaves no result")
+    } finally {
+      await w.stopAndWait()
+      await qs.close()
+    }
+  })
+
+  test("cancel: a queued task is stopped at its pre-run check, undo_on_cancel runs the undo", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n })
+    const store = await qs.workflowStore()
+    const ran: string[] = []
+    const w = new Worker<string>(async (job) => void ran.push(job.id), 2)
+    const late = new Worker<string>(async (job) => void ran.push(job.id), 2)
+    try {
+      const q = w.withQueue(await qs.queue("c"))
+      const held = await qs.queue("held") // no worker yet
+      const wf = new Workflow(store, { id: "cx" })
+      const a = wf.add("a", q, "a").undo(q, "undo-a")
+      wf.add("b", new ProducerQueue<string>(held), "b").after(a)
+      wf.add("c", q, "c").after(a)
+      await wf.submit()
+      await until(async () => ((await store.record("cx")).tasks[1]!.state === "pending" ? true : null))
+      assert.equal(await store.runnable("cx", "nope", false), false, "unknown task")
+      await wf.cancel()
+      assert.equal(await store.runnable("cx", "b", false), false, "cancelled")
+      late.withQueue(held)
+      const r = await wf.wait()
+      assert.equal(r.state, "compensated")
+      assert.equal(r.undoOnCancel, true)
+      assert.deepEqual(states(r), { a: "completed", "a:undo": "completed", b: "cancelled", c: "completed" })
+      assert.ok(!ran.includes("wf:cx:b"), "b never ran")
+      await assert.rejects(store.runnable("nope", "a", false), WorkflowNotFoundError)
+      await assert.rejects(store.cancel("nope"), WorkflowNotFoundError)
+    } finally {
+      await w.stopAndWait()
+      await late.stopAndWait()
+      await qs.close()
+    }
+  })
+
+  test("finishTask: result limit, re-finish returns every target, gone workflow settles", async () => {
+    const n = ns()
+    const errors: Error[] = []
+    const qs = await RedisQueues.connect(url, { namespace: n, onError: (e) => errors.push(e) })
+    const store = await qs.workflowStore({ resultLimit: 8 })
+    try {
+      const qa = await qs.queue("a")
+      const qp = await qs.priorityQueue("p")
+      const wf = new Workflow(store, { id: "fin" })
+      const a = wf.add("a", new ProducerQueue<number>(qa), 1).undo(new ProducerPriorityQueue<number>(qp), 2)
+      wf.add("b", new ProducerPriorityQueue<number>(qp), 3).after(a)
+      await wf.submit()
+      const it = (await qa.dequeue())!
+      const end = { workflow: "fin", task: "a", outcome: "completed" as const, result: JSON.stringify("ninebytes") }
+      assert.deepEqual(await store.finishTask(qa.queueId(), it.ackId, end), { pushed: [], ok: true })
+      let r = await store.record("fin")
+      assert.deepEqual([r.state, r.tasks[0]!.state, r.tasks[0]!.reason], ["failed", "failed", "varmq: task result too large"])
+      assert.deepEqual(await store.finishTask(qa.queueId(), it.ackId, end), { pushed: [qa.queueId(), qp.queueId()], ok: true }, "re-finish")
+      assert.deepEqual(await store.finishTask("redisq:other:fifo:{x}", it.ackId, end), { pushed: [], ok: false }, "queue of another scope")
+      assert.match(errors[0]!.message, /is not a queue of scope/)
+
+      // an item in a queue its t: does not name: settled, no workflow step
+      const wf2 = new Workflow(store, { id: "gone" })
+      wf2.add("a", new ProducerQueue<number>(qa), 1)
+      await wf2.submit()
+      assert.equal(await qp.enqueue(serializeJob("wf:gone:a", 1, { wf: "gone", task: "a" }), ""), true)
+      const stray = (await qp.dequeue())!
+      const fin = { workflow: "gone", task: "a", outcome: "completed" as const }
+      assert.deepEqual(await store.finishTask(qp.queueId(), stray.ackId, fin), { pushed: [], ok: true })
+      assert.equal((await store.record("gone")).tasks[0]!.state, "pending", "no step from another queue")
+      // gone workflow: settles, ok, no ids
+      const it2 = (await qa.dequeue())!
+      await raw.sendCommand(["DEL", `redisq:${n}:wf:gone`])
+      assert.deepEqual(await store.finishTask(qa.queueId(), it2.ackId, fin), { pushed: [], ok: true })
+      assert.equal(await raw.sendCommand(["HLEN", qa.queueId() + ":nacked"]), 0)
+      assert.equal(await raw.sendCommand(["HLEN", qp.queueId() + ":nacked"]), 0)
+    } finally {
+      await qs.close()
+    }
+  })
+
+  test("a task whose scope has no store is held unrun, then runs once a store is registered", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n })
+    const ran: string[] = []
+    const w = new Worker<string>(async (job) => void ran.push(job.id), 1)
+    try {
+      const q = await qs.queue("m", { visibilityTimeout: 1_000 })
+      const first = await qs.workflowStore()
+      const wf = new Workflow(first, { id: "ms" })
+      wf.add("a", new ProducerQueue<string>(q), "a")
+      await wf.submit()
+      first.close() // unregistered: workers find no store for the scope
+      w.withQueue(q)
+      await until(async () => ((await raw.sendCommand(["HLEN", q.queueId() + ":nacked"])) === (1 as unknown) ? true : null))
+      await sleep(300)
+      assert.deepEqual(ran, [], "held, not run")
+      assert.equal((await first.record("ms")).tasks[0]!.state, "pending")
+      await qs.workflowStore() // the visibility requeue hands it to the worker again
+      const r = await Workflow.open(first, "ms").wait()
+      assert.equal(r.state, "completed")
+      assert.deepEqual(ran, ["wf:ms:a"])
+    } finally {
+      await w.stopAndWait()
+      await qs.close()
+    }
+  })
+
+  test("purge cancels the workflow items it removes; the store's retention applies", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n })
+    const store = await qs.workflowStore({ retention: 60_000 })
+    try {
+      const qa = await qs.queue("pa")
+      const qb = await qs.priorityQueue("pb")
+      const wf = new Workflow(store, { id: "pg" })
+      const a = wf.add("a", new ProducerQueue<number>(qa), 1)
+      wf.add("b", new ProducerPriorityQueue<number>(qb), 2).after(a)
+      wf.add("c", new ProducerPriorityQueue<number>(qb), 3).after(a).always()
+      await wf.submit()
+      assert.equal(await qa.enqueue(serializeJob("plain", 0), ""), true)
+      await qa.purge()
+      const r = await store.record("pg")
+      assert.deepEqual(states(r), { a: "cancelled", b: "cancelled", c: "pending" })
+      assert.equal(r.tasks[0]!.reason, "queue purged")
+      assert.equal(await qa.len(), 0)
+      assert.equal(await qb.len(), 1, "c released by its always policy")
+      const it = (await qb.dequeue())!
+      assert.ok((await store.finishTask(qb.queueId(), it.ackId, { workflow: "pg", task: "c", outcome: "completed" })).ok)
+      assert.equal((await store.record("pg")).state, "failed")
+      const ttl = (await raw.sendCommand(["PTTL", `redisq:${n}:wf:pg`])) as number
+      assert.ok(ttl > 0 && ttl <= 60_000, `ttl ${ttl}`)
+    } finally {
+      await qs.close()
     }
   })
 })
