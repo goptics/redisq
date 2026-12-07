@@ -257,7 +257,7 @@ export class RedisQueue
     for (const o of batch) {
       if (o.op === "cancel") {
         if (this.closed) throw new Error("redisq: queue closed")
-        return [(await run(this.host.client, "cancelJob", [this.k("jobs"), this.k("cancelled"), this.control], [o.id, cancelTTL])) !== 0]
+        return [await this.cancelNow(o.id)]
       }
       if (o.op === "push") pushes.push(o.data)
       else once.push([o.id, o.data])
@@ -623,13 +623,20 @@ export class RedisQueue
    * Asks every process to cancel job id: a waiting job is dropped by the pop
    * that would hand it out (record and outcome cancelled), a running one is
    * announced to onCancel. JobEndedError when its record shows it ended. An
-   * unknown id is marked too (24 h). Goes after this object's earlier
-   * enqueue calls, still queued or in flight (one chain).
+   * unknown id is marked too (24 h). FIFO: goes after this object's
+   * earlier enqueue calls, still queued or in flight (one chain). Priority:
+   * sent at once, as its pushes are.
    */
   async cancelJob(id: string): Promise<void> {
     if (id === "") throw new Error("redisq: empty job id")
     if (this.closed) throw new Error("redisq: queue closed")
-    if (!(await this.chain.do({ op: "cancel", id }, 0))) throw new JobEndedError()
+    const live = this.kind === "prio" ? await this.cancelNow(id) : await this.chain.do({ op: "cancel", id }, 0)
+    if (!live) throw new JobEndedError()
+  }
+
+  /** The cancelJob script; false: the job had ended. */
+  private async cancelNow(id: string): Promise<boolean> {
+    return (await run(this.host.client, "cancelJob", [this.k("jobs"), this.k("cancelled"), this.control], [id, cancelTTL])) !== 0
   }
 
   /**

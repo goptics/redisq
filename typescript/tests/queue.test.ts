@@ -208,6 +208,10 @@ describe("redisq adapter", () => {
       assert.ok((await Promise.all([q.enqueue(serializeJob("A", 0), ""), q.enqueue(serializeJob("C", 0), ""), q.enqueue(serializeJob("B", 0), "B")])).every((v) => v))
       const ids = ((await raw.sendCommand(["LRANGE", q.queueId(), "0", "-1"])) as string[]).map((v) => JSON.parse(v).id as string)
       assert.deepEqual(ids, ["A", "C", "B"])
+      // priority pushes go direct, so cancels do too: a later push with the id re-adds the job
+      const pq = await qs.priorityQueue("order")
+      await Promise.all([pq.cancelJob("pa"), pq.cancelJob("pb"), pq.enqueueWithPriority(serializeJob("pb", 1), 0, "pb")])
+      assert.equal(JSON.parse((await pq.dequeue())!.payload).id, "pb", "the push after the cancel wins")
     } finally {
       await qs.close()
     }
