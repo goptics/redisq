@@ -19,14 +19,16 @@
 //	                                           Runnable, FinishTask (completed or failed), print it
 //	tsinterop wfrecord <ns> <id>               Record
 //	tsinterop wfe <ns> <id> <a> <b> <undo>     submit plan E (JSON data a, b, undo decoded to any), print the error
-//	tsinterop bench <ns> [n] [rounds]          throughput bench, typescript/bench/throughput.bench.ts's Go
+//	tsinterop bench <ns> [n] [rounds]          throughput bench in namespace <ns><8 random chars>, typescript/bench/throughput.bench.ts's Go
 //	                                           counterpart (plain goroutines, no varmq core); prints a table
 //
 // REDIS_URL picks the server. Output: one JSON document on stdout.
 package main
 
 import (
+	"cmp"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -38,7 +40,6 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -497,11 +498,11 @@ func dump(url, ns string) []entry {
 		}
 		// sets and hashes have no order; a zset scored by time orders by the clock, which differs per run
 		if e.Type == "set" || e.Type == "hash" || (e.Type == "zset" && len(e.Value) > 0 && strings.Contains(e.Value[0][1], "<t>")) {
-			sort.Slice(e.Value, func(i, j int) bool { return strings.Join(e.Value[i], "\x00") < strings.Join(e.Value[j], "\x00") })
+			slices.SortFunc(e.Value, func(a, b []string) int { return strings.Compare(strings.Join(a, "\x00"), strings.Join(b, "\x00")) })
 		}
 		es = append(es, e)
 	}
-	sort.Slice(es, func(i, j int) bool { return es[i].Key < es[j].Key })
+	slices.SortFunc(es, func(a, b entry) int { return cmp.Compare(a.Key, b.Key) })
 	return es
 }
 
@@ -513,6 +514,8 @@ const benchItem = `{"id":"","status":"Created","data":{"n":1},"enqueued_at":1765
 // until the queue is empty (the TS side runs a varmq Worker, which pops in
 // batches). jobs/s, median of rounds.
 func bench(url, ns string, rest []string) {
+	// own namespace per run (TS bench same): the cleanup below deletes only what this run wrote
+	ns += rand.Text()[:8]
 	n, rounds := 10000, 3
 	if len(rest) > 0 {
 		n, _ = strconv.Atoi(rest[0])
@@ -595,7 +598,7 @@ func bench(url, ns string, rest []string) {
 		for i := range rs {
 			rs[i] = round(s.body)
 		}
-		sort.Float64s(rs)
+		slices.Sort(rs)
 		fmt.Printf("%-26s %8.0f jobs/s\n", s.name, rs[rounds/2])
 	}
 	check(qs.Close())
