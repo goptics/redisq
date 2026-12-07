@@ -10,7 +10,6 @@
     "directory": "typescript"
   },
   "main": "./dist/index.js",
-  "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
@@ -28,7 +27,7 @@
     "test:node": "npm run build && tsc -p tsconfig.test.json && node tests/with-redis.mjs node --test --test-concurrency=1 \".test-build/tests/**/*.test.js\"",
     "test:bun": "npm run build && tsc -p tsconfig.test.json && node tests/with-redis.mjs bun test --timeout 120000 --cwd .test-build",
     "test": "npm run test:node && npm run test:bun",
-    "bench": "node tests/with-redis.mjs node --experimental-transform-types --no-warnings bench/throughput.bench.ts",
+    "bench": "node tests/with-redis.mjs node --experimental-strip-types --no-warnings bench/throughput.bench.ts",
     "bench:bun": "node tests/with-redis.mjs bun bench/throughput.bench.ts",
     "bench:go": "node tests/with-redis.mjs go run ../internal/tsinterop bench bench"
   },

@@ -1,6 +1,6 @@
 // Throughput bench, jobs/s against one Redis: enqueue (sequential, 64 in
 // flight) and a Worker running no-op jobs at concurrency 1, 8, 64.
-//   npm run bench          Node, --experimental-transform-types (REDIS_URL, else a throwaway container)
+//   npm run bench          Node, --experimental-strip-types (REDIS_URL, else a throwaway container)
 //   npm run bench:bun      Bun
 //   npm run bench:go       Go redisq counterpart (internal/tsinterop bench)
 // Options: --n=<jobs per round> (default 10000), --rounds=<n> (default 3, median printed).
