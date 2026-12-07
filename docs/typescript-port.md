@@ -2,7 +2,7 @@
 
 Date: 2026-12-07. Status: phases 1-4 built (local, unpushed). Source: redisq main @ `6fa4e41` (v1.6.0, spec `redis-storage.md` 1.10.0). Target: adapter for `@goptics/varmq` TS port (goptics/varmq#213, open).
 
-Spec 1.10.1 (`t:<task>` bytes, D9.1; plan hash note): varmq branch `docs/spec-workflow-task-bytes`, commit `c64fbab4`, unmerged (local only, not on GitHub yet).
+Spec 1.10.1 (`t:<task>` bytes, D9.1; plan hash note): varmq branch `feat/spec-1.10.1`, commit `ef5446b3` (also section 3 envelope key rules), unmerged (local only, not on GitHub yet).
 
 Evidence tags:
 - **[code]** checked in source for this doc.

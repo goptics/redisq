@@ -59,7 +59,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: goptics/varmq
-          ref: 946bc4650c3f4fc2c7d179feeff4cc633a43a82f
+          ref: f6da683fcddfdbd290fb0dca1400b9bd0cc8686e
           path: .varmq
           fetch-depth: 0 # spec drift test reads the commit spec/version.json pins
           persist-credentials: false
