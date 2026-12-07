@@ -100,6 +100,11 @@ export function untrack(q: RedisQueue): void {
   if (s?.delete(q) && s.size === 0) live.delete(k)
 }
 
+/** Drops ackId, settled by a store, from the claims of the live objects of base (its owner holds it; Set.delete elsewhere is a no-op). */
+function unclaim(scope: string, base: string, ackId: string): void {
+  for (const q of live.get(liveKey(scope, base)) ?? []) q.unclaim(ackId)
+}
+
 function liveQueue(scope: string, base: string): RedisQueue | undefined {
   for (const q of live.get(liveKey(scope, base)) ?? []) return q
   return undefined
@@ -182,15 +187,15 @@ export class RedisWorkflowStore implements WorkflowStore, WorkflowInspector, Wor
   /** @internal use RedisQueues.workflowStore */
   constructor(client: Client, scope: string, prefix: string, report: Report, opts: WorkflowStoreOptions = {}) {
     const limit = opts.resultLimit ?? defaultResultLimit
-    if (!(limit > 0)) throw new Error(`redisq: workflow result limit ${limit} must be above 0`)
+    if (!Number.isSafeInteger(limit) || limit <= 0) throw new Error(`redisq: workflow result limit ${limit} must be a whole number of bytes above 0`)
     const ret = opts.retention ?? defaultRetention
-    if (!(ret >= 1)) throw new Error(`redisq: workflow retention ${ret} ms must be at least 1 ms`)
+    if (!Number.isSafeInteger(ret) || ret <= 0) throw new Error(`redisq: workflow retention ${ret} must be a whole number of ms above 0`)
     this.client = client
     this.scope = scope
     this.prefix = prefix
     this.report = report
-    this.resultLimit = Math.floor(limit)
-    this.retention = Math.floor(ret)
+    this.resultLimit = limit
+    this.retention = ret
   }
 
   /** @internal registers (ScopeRegisteredError when the scope has another store). */
@@ -342,7 +347,9 @@ export class RedisWorkflowStore implements WorkflowStore, WorkflowInspector, Wor
     try {
       if (!validWorkflowId(e.workflow) || !validTaskName(e.task)) {
         // settled as a plain job (Go q.finish)
-        return { pushed: [], ok: ((await run(this.client, "finish", settle, args)) as number) >= 0 }
+        const ok = ((await run(this.client, "finish", settle, args)) as number) >= 0
+        if (ok) unclaim(this.scope, q.base, ackId)
+        return { pushed: [], ok }
       }
       const wfKey = this.key(e.workflow)
       const pushed = await retry(async () => {
@@ -352,6 +359,7 @@ export class RedisWorkflowStore implements WorkflowStore, WorkflowInspector, Wor
         ])) as Array<number | string>
         return r[0] === 2 ? reread : (r.slice(1) as string[])
       })
+      unclaim(this.scope, q.base, ackId)
       return { pushed, ok: true }
     } catch (error) {
       this.report(new Error(`redisq: finishing workflow ${e.workflow} task ${e.task}: ${(error as Error).message}`, { cause: error }))

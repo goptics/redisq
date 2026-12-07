@@ -488,6 +488,11 @@ export class RedisQueue
     return res >= 0
   }
 
+  /** @internal a store settled ackId (finishTask): no longer this object's claim. */
+  unclaim(ackId: string): void {
+    this.claims.delete(ackId)
+  }
+
   // ---- len, wakes (Go notification.go)
 
   /**

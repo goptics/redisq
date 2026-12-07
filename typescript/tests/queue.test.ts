@@ -1051,6 +1051,38 @@ describe("redisq workflow store", () => {
     }
   })
 
+  test("finishTask drops the settled ack IDs from the live object's claims", async () => {
+    const qs = await RedisQueues.connect(url, { namespace: ns(), onError: () => {} })
+    const store = await qs.workflowStore()
+    try {
+      const q = await qs.queue("claims")
+      for (let i = 0; i < 50; i++) assert.equal(await q.enqueue(serializeJob("j" + i, i), ""), true)
+      const { items } = await q.dequeueBatchWithAckIds(50)
+      assert.equal(items.length, 50)
+      for (const [i, it] of items.entries()) {
+        // half through wfFinish (workflow gone), half settled as plain jobs (not a workflow id)
+        const end = { workflow: i % 2 === 0 ? "wf1" : "", task: "t1", outcome: "completed" as const, result: "1" }
+        assert.equal((await store.finishTask(q.queueId(), it.ackId, end)).ok, true)
+      }
+      assert.equal((q as unknown as { claims: Set<string> }).claims.size, 0)
+      assert.equal(await raw.sendCommand(["HLEN", q.queueId() + ":nacked"]), 0)
+    } finally {
+      await qs.close()
+    }
+  })
+
+  test("workflowStore rejects a retention or result limit that is not a whole number above 0", async () => {
+    const qs = await RedisQueues.connect(url, { namespace: ns() })
+    try {
+      for (const o of [{ retention: Infinity }, { retention: 0 }, { retention: 1.5 }, { resultLimit: Infinity }, { resultLimit: -1 }, { resultLimit: NaN }]) {
+        await assert.rejects(qs.workflowStore(o), /must be a whole number/, JSON.stringify(o))
+      }
+      assert.equal((await qs.workflowStore({ retention: 1, resultLimit: 1 })).retention, 1)
+    } finally {
+      await qs.close()
+    }
+  })
+
   test("a task whose scope has no store is held unrun, then runs once a store is registered", async () => {
     const n = ns()
     const qs = await RedisQueues.connect(url, { namespace: n })
