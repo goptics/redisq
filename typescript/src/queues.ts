@@ -31,6 +31,7 @@ const offlineQueue = 10_000 // commands held while reconnecting; more reject
 const closeBound = 3_000
 const connectBound = 10_000
 const pruneAfter = 300_000 // Go pruneAfterMS (spec 8.3)
+const lagWarnGap = 60_000 // at most one event-loop lag warning a minute
 
 interface Route {
   fns: Set<Listener>
@@ -59,6 +60,9 @@ export class RedisQueues implements InstanceRegistry {
   private closing: Promise<void> | null = null
   private reports: { stop: AbortController; done: Promise<void> } | null = null
   private wfStore: RedisWorkflowStore | null = null
+  private lastRun = 0 // Date.now() at the last timer run
+  private lagging = false
+  private lagWarned = -Infinity
 
   private constructor(client: Client, sub: Client, own: boolean, namespace: string, addr: string, db: number, report: Report) {
     this.client = client
@@ -191,6 +195,7 @@ export class RedisQueues implements InstanceRegistry {
       throw error
     }
     this.timer ??= setInterval(() => {
+      this.checkLag()
       this.resubscribe()
       for (const q of this.queues) {
         q.tick().catch(this.report)
@@ -199,6 +204,33 @@ export class RedisQueues implements InstanceRegistry {
       }
     }, 1000)
     return q
+  }
+
+  /**
+   * The 1 s timer renews every heartbeat: a run late by over half the
+   * shortest heartbeat timeout means the event loop stalls near the point
+   * where other processes take this one for dead and run its jobs again.
+   * Reports once per stall, at most once a minute. Date.now(): a wall-clock
+   * step can warn once falsely; fake timers can drive it.
+   */
+  private checkLag(): void {
+    const now = Date.now()
+    const lag = this.lastRun === 0 ? 0 : now - this.lastRun - 1000
+    this.lastRun = now
+    let hb = Infinity
+    for (const q of this.queues) if (q.hbt > 0) hb = Math.min(hb, q.hbt * 1000)
+    if (lag <= hb / 2) {
+      this.lagging = false
+      return
+    }
+    if (this.lagging || now - this.lagWarned < lagWarnGap) return
+    this.lagging = true
+    this.lagWarned = now
+    this.report(
+      new Error(
+        `redisq: event loop blocked ${lag} ms, over half the heartbeat timeout (${hb} ms): other processes may take this one for dead and run its jobs again; move CPU work to worker_threads or raise heartbeatTimeout`,
+      ),
+    )
   }
 
   /**

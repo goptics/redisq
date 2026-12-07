@@ -136,7 +136,8 @@ export class RedisQueue
   private readonly control: string // <base>:control: pause, resume, cancel messages
   private readonly outcomes: Outcomes
   private readonly vt: number // s
-  private readonly hbt: number // s
+  /** @internal heartbeat timeout, s; 0 = off */
+  readonly hbt: number
   protected readonly window: number // ms
   private readonly keepCompleted: Retention
   private readonly keepFailed: Retention

@@ -917,6 +917,29 @@ describe("redisq results, outcomes, cancel, pause, inspection, instances", () =>
   })
 })
 
+describe("redisq event-loop lag", () => {
+  const lagged = (errors: Error[]) => errors.filter((e) => e.message.includes("event loop blocked"))
+
+  test("a blocked event loop reports once through onError (duplicate-run risk)", async () => {
+    const errors: Error[] = []
+    const qs = await RedisQueues.connect(url, { namespace: ns(), onError: (e) => errors.push(e) })
+    try {
+      await qs.queue("lag", { heartbeatTimeout: 5_000 }) // warns past 2.5 s
+      await sleep(1_200) // one timer run: the base the next is measured from
+      const end = Date.now() + 3_700 // late by at least 3.7 s - 1 s period
+      while (Date.now() < end) {
+        // busy-wait: a CPU-bound handler
+      }
+      await until(async () => (lagged(errors).length > 0 ? true : null), 5_000)
+      await sleep(1_100)
+      assert.equal(lagged(errors).length, 1)
+      assert.match(lagged(errors)[0]!.message, /half the heartbeat timeout \(5000 ms\)/)
+    } finally {
+      await qs.close()
+    }
+  })
+})
+
 describe("redisq workflow store", () => {
   /** Task (and undo) states by name. */
   const states = (r: { tasks: Array<{ name: string; state: string; undo?: { state: string } }> }) =>
