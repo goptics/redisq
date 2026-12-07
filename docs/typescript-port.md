@@ -338,6 +338,18 @@ Every scenario: raw bytes unmodified, outcome `result` raw, records snake_case.
 | 7 | Client injection in v1 | Yes, node-redis client only |
 | 8 | Capacity, `JobReader` | Not in v1 (D8 g, i) |
 
+## Deviations (phase 2)
+
+Built differently from §4 or Go; behaviour on the wire unchanged.
+
+- Layout: no `control.ts`, `instances.ts`. Pause and cancel live in `queue.ts` (they share the pop's pause gen), instance records in `queues.ts`. `inspect.ts` maps records only.
+- Channels: `RedisQueues` routes each subscribed channel to its queue objects (one `SUBSCRIBE` per channel, one node-redis listener), so closing one of two objects of a queue never unsubscribes the other.
+- Outcome subscribe: one `SUBSCRIBE` per first watcher of an id, sent in the caller's tick (node-redis pipelines one tick's commands), so it goes out before an `enqueue` that follows a sync `subscribeOutcome`. Go coalesces concurrent callers into one command and returns once it is written. Catch-up reads of one tick are one `HMGET`, sent once the `SUBSCRIBE` reply is in (Go: once written).
+- Sweep catch-up: up to 500 ids, swept ids move to the back (Go: random map order).
+- Pause: a pop that gets an item sets `paused()` false (Go: sweep and messages only). A local resume (own, message or sweep) also announces `"enqueued"`: a paused consumer is not in `:idle`, so the resume script's wake skips it.
+- `jobs("cancelled")`: filters `:failed` records, page after the filter, at most 50 000 records read per call. Completed and failed records carry `result` decoded and `resultSize` (of the re-encoded value); Go `Jobs` leaves `result` out.
+- `onError` option on `RedisQueues`: one sink for background errors (Go logs).
+
 ## 10. Not verified
 
 - node-redis major version facts (v6, RESP3 default), Bun 1.4 Redis features, package sizes [research, R3].

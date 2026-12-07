@@ -34,10 +34,23 @@ await queue.add({ to: "a@example.com" })
 await queue.add({ to: "b@example.com" }, { jobId: "welcome-b" }) // stored once per id (dedupe window)
 
 await worker.stopAndWait()
-await qs.close() // stops the sweep, hands back unacked jobs, closes connections
+await qs.close() // stops the sweep, hands back unacked jobs, removes the instance record, closes connections
 ```
 
 Queue options (ms, Go defaults): `visibilityTimeout` 300 000, `heartbeatTimeout` 30 000 (min 5 000, 0 off), `dedupWindow` 300 000, `completedRetention` unset (no completed records), `failedRetention` 10 000 for 7 days.
+
+`RedisQueues.connect` options: `namespace`; `instanceReports` (ms, 1 000 to 60 000: core `reportInstances` on this storage, record removed on close; call `setInstanceId` first, one per namespace and process); `onError` (every background error: sweep, wake, subscribe, hooks; default `console.error`).
+
+## Results, outcomes, cancel, pause, inspection
+
+The core finds these by method name; a Worker or `Producer*Queue` over the queue uses them. Same as Go redisq.
+
+- `acknowledgeResult(ackId, json)`: result stored raw in record and outcome; not JSON → `false`. `acknowledgeCancelled(ackId, reason)`: counted failed, state `cancelled`.
+- `watchOutcome(id, fn)`, `subscribeOutcome(id, fn)` → `{ catchUp, cancel }`: sync. `fn` gets `{ id, state, error?, result? }`, `result` decoded. Message on `<base>:done:<id>`, then the Job Record (catch-up and each sweep). A job that ended before the watch is reported only while its record is kept: set `completedRetention` for that.
+- `cancelJob(id)`: waiting job dropped at pop (outcome `cancelled`), running one announced to `onCancel(fn)` (stale marks dropped); `JobEndedError` once its record shows it ended. Cooperative: watch `job.signal`.
+- `pause()`, `resume()`, `paused()` (local, no I/O), `onPauseChange(fn)`: every process, every consumer. Messages on `<base>:control`; the 1 s sweep re-reads `:paused`.
+- `queueStats()`, `jobs(state, offset, limit)` (`QueueInspector`): `waiting` → empty page; `cancelled` → failed records with state `cancelled`.
+- `RedisQueues` is an `InstanceRegistry`: `reportInstance`, `removeInstance`, `instances()` (Redis clock: `beatAt`, `lost` past 3 intervals). Records snake_case, Go key order: Go and TS read each other's.
 
 ## Go interop
 
@@ -48,4 +61,4 @@ Keys, Lua scripts (generated from Go: `src/scripts.gen.ts`), ack IDs, queue ID a
 - Every process on a queue runs the same storage spec version.
 - Handlers async; CPU work in `worker_threads`. A blocked event loop misses heartbeats, and another process runs the job again.
 
-Phase 1: queues only. Not yet: result ack, outcomes, cancel, pause, inspection, instance records, workflow store. Capacity is not supported (as Go).
+Not yet: workflow store. Capacity is not supported (as Go). `JobReader` (`job(id)`) not implemented (as Go).

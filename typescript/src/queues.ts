@@ -258,7 +258,8 @@ export class RedisQueues implements InstanceRegistry {
 
   /**
    * Stops the timer, closes every open queue (hands back its unacked items),
-   * then closes the subscriber and, if ours, the client. Bounded: past 3 s
+   * stops instance reports (removes the record), then closes the subscriber
+   * and, if ours, the client. Bounded: past 3 s
    * the connections are destroyed and it rejects. Idempotent. Rejects with a
    * queue's Redis error after the connections are closed.
    */
