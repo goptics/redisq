@@ -20,13 +20,21 @@ on:
       - "go.sum"
       - ".github/workflows/typescript-ci.yml"
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
 
+    strategy:
+      fail-fast: false
+      matrix:
+        redis: ["7.2", "latest"] # floor (design D4) and newest
+
     services:
       redis:
-        image: redis:7.4
+        image: redis:${{ matrix.redis }}
         ports:
           - 6379:6379
         options: >-
@@ -40,6 +48,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # @goptics/varmq is not on npm yet: build it from source.
       # TODO: once goptics/varmq#213 merges, pin ref to a merged SHA or tag (branch ref is mutable).
@@ -49,6 +59,7 @@ jobs:
           repository: goptics/varmq
           ref: feat/ts-adapter-contract
           path: .varmq
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -56,7 +67,7 @@ jobs:
           node-version: 22
 
       - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
 
       - name: Set up Go
         uses: actions/setup-go@v5
