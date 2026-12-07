@@ -39,7 +39,14 @@ export function rowJob(row: unknown, state: JobState): JobRecord {
   return job(id, state, unwrapRaw(item), started, 0, attempts)
 }
 
-/** A Job Record (spec 4); null when it doesn't parse (Go skips it). */
+/** A string field as Go json.Unmarshal reads it: absent or null "", another type undefined (the record fails). */
+const str = (v: unknown): string | undefined => (v == null ? "" : typeof v === "string" ? v : undefined)
+
+/**
+ * A Job Record (spec 4); null when it doesn't parse (Go skips it): not JSON,
+ * not an object, id or state not a string. An id or state absent or null
+ * is "", as Go's zero value.
+ */
 export function recordJob(rec: string): JobRecord | null {
   let r: unknown
   try {
@@ -47,10 +54,14 @@ export function recordJob(rec: string): JobRecord | null {
   } catch {
     return null
   }
-  if (!isObject(r) || typeof r.id !== "string" || typeof r.state !== "string") return null
+  if (r === null) r = {} // Go: null decodes to the zero record
+  if (!isObject(r)) return null
+  const id = str(r.id)
+  const state = str(r.state)
+  if (id === undefined || state === undefined) return null
   const attempts = Number.isSafeInteger(r.attempts) ? (r.attempts as number) : 0
   // state as stored: a reader shows a state it does not know (spec 7)
-  const j = job(r.id, r.state as JobState, unwrap(r.item), time(r.started_at), time(r.finished_at), attempts)
+  const j = job(id, state as JobState, unwrap(r.item === undefined ? "" : r.item), time(r.started_at), time(r.finished_at), attempts) // absent item: Go ""
   if (Array.isArray(r.errors) && r.errors.length > 0) j.errors = r.errors as JobError[]
   if ("result" in r) {
     j.result = r.result

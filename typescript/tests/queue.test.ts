@@ -567,6 +567,43 @@ describe("redisq results, outcomes, cancel, pause, inspection, instances", () =>
     }
   })
 
+  test("jobs: page bounds are clamped to whole numbers within 2^53 (Infinity: the rest)", async () => {
+    const qs = await RedisQueues.connect(url, { namespace: ns() })
+    try {
+      const q = await qs.queue("inf", keep)
+      for (const id of ["a", "b", "c", "d"]) assert.equal(await q.enqueue(serializeJob(id, 1), id), true)
+      assert.equal(await q.acknowledge((await q.dequeue())!.ackId), true)
+      assert.equal(await q.reject((await q.dequeue())!.ackId, "bad"), true)
+      assert.ok(await q.dequeue())
+      const want = { pending: ["d"], processing: ["c"], completed: ["a"], failed: ["b"], cancelled: [] as string[] }
+      for (const [st, ids] of Object.entries(want)) {
+        assert.deepEqual((await q.jobs(st as JobState, 0, Infinity)).map((j) => j.id), ids, st)
+        assert.deepEqual((await q.jobs(st as JobState, -Infinity, Number.MAX_VALUE)).map((j) => j.id), ids, st)
+        assert.deepEqual(await q.jobs(st as JobState, Infinity, Infinity), [], st)
+        assert.deepEqual(await q.jobs(st as JobState, 0, NaN), [], st)
+      }
+    } finally {
+      await qs.close()
+    }
+  })
+
+  test("jobs keeps a record without id or state, zero values, as Go; a wrong type is skipped", async () => {
+    const qs = await RedisQueues.connect(url, { namespace: ns() })
+    try {
+      const q = await qs.queue("zero")
+      const base = q.queueId()
+      await raw.sendCommand(["HSET", base + ":jobs", "r1", '{"state":"failed","item":null}', "r2", '{"id":5,"state":"failed"}', "r3", "null", "r4", '{"id":"r4","state":"failed","attempts":2}'])
+      await raw.sendCommand(["ZADD", base + ":failed", "4", "r1", "3", "r2", "2", "r3", "1", "r4"])
+      assert.deepEqual(await q.jobs("failed", 0, 10), [
+        { id: "", state: "failed", payload: null, attempts: 0 },
+        { id: "", state: "", payload: "", attempts: 0 },
+        { id: "r4", state: "failed", payload: "", attempts: 2 },
+      ])
+    } finally {
+      await qs.close()
+    }
+  })
+
   test("pending and processing pages, as Go Jobs", async () => {
     const qs = await RedisQueues.connect(url, { namespace: ns() })
     try {

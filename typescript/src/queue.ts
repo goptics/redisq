@@ -796,11 +796,12 @@ export class RedisQueue
       default:
         throw new Error(`redisq: unknown job state ${JSON.stringify(state)}`)
     }
-    limit = Math.floor(limit)
-    if (!(limit > 0)) return []
-    offset = Math.max(0, Math.floor(offset) || 0)
+    // Go int64 page bounds; here whole numbers clamped to [0, 2^53 - 1] (Infinity: the rest of the list)
+    limit = pageInt(limit)
+    if (limit === 0) return []
+    offset = pageInt(offset)
     if (state === "cancelled") return this.cancelledJobs(offset, limit, signal)
-    const rows = await this.jobPage(state, offset, offset + limit - 1, signal)
+    const rows = await this.jobPage(state, offset, Math.min(offset + limit - 1, Number.MAX_SAFE_INTEGER), signal)
     if (state === "pending" || state === "processing") return rows.map((row) => rowJob(row, state))
     const out: JobRecord[] = []
     for (const rec of rows) {
@@ -938,6 +939,11 @@ export class RedisPriorityQueue extends RedisQueue implements IDistributedPriori
     }
     return true
   }
+}
+
+/** A jobs page bound: floored, NaN 0, within [0, 2^53 - 1]. */
+function pageInt(n: number): number {
+  return Number.isNaN(n) ? 0 : Math.min(Math.max(Math.floor(n), 0), Number.MAX_SAFE_INTEGER)
 }
 
 function resv(start: bigint): string {
