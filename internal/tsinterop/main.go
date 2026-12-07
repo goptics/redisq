@@ -19,6 +19,8 @@
 //	                                           Runnable, FinishTask (completed or failed), print it
 //	tsinterop wfrecord <ns> <id>               Record
 //	tsinterop wfe <ns> <id> <a> <b> <undo>     submit plan E (JSON data a, b, undo decoded to any), print the error
+//	tsinterop bench <ns> [n] [rounds]          throughput bench, typescript/bench/throughput.bench.ts's Go
+//	                                           counterpart (plain goroutines, no varmq core); prints a table
 //
 // REDIS_URL picks the server. Output: one JSON document on stdout.
 package main
@@ -34,10 +36,13 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/goptics/redisq"
@@ -57,6 +62,9 @@ func main() {
 		return
 	case "instances":
 		instances(url, ns, rest[0], rest[1])
+		return
+	case "bench":
+		bench(url, ns, rest)
 		return
 	}
 	qs := redisq.New(url, redisq.WithNamespace(ns))
@@ -495,6 +503,113 @@ func dump(url, ns string) []entry {
 	}
 	sort.Slice(es, func(i, j int) bool { return es[i].Key < es[j].Key })
 	return es
+}
+
+// benchItem: same bytes as typescript/bench/throughput.bench.ts.
+const benchItem = `{"id":"","status":"Created","data":{"n":1},"enqueued_at":1765101600000}`
+
+// bench is the TS bench's scenarios on Go redisq: enqueue sequential and
+// from 64 goroutines; c goroutines each popping one item and acking it
+// until the queue is empty (the TS side runs a varmq Worker, which pops in
+// batches). jobs/s, median of rounds.
+func bench(url, ns string, rest []string) {
+	n, rounds := 10000, 3
+	if len(rest) > 0 {
+		n, _ = strconv.Atoi(rest[0])
+	}
+	if len(rest) > 1 {
+		rounds, _ = strconv.Atoi(rest[1])
+	}
+	const inFlight = 64
+	item := []byte(benchItem)
+	pool := func(total, workers int, fn func()) {
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				for next.Add(1) <= int64(total) {
+					fn()
+				}
+			})
+		}
+		wg.Wait()
+	}
+	fill := func(q *redisq.Queue) { pool(n, inFlight, func() { must(q.Enqueue(item)) }) }
+	qs := redisq.New(url, redisq.WithNamespace(ns))
+	seq := 0
+	round := func(body func(q *redisq.Queue) time.Duration) float64 {
+		q := qs.NewQueue("q" + strconv.Itoa(seq))
+		seq++
+		took := body(q)
+		q.Purge()
+		check(q.Close())
+		return float64(n) / took.Seconds()
+	}
+	type scenario struct {
+		name string
+		body func(q *redisq.Queue) time.Duration
+	}
+	scenarios := []scenario{
+		{"enqueue, sequential", func(q *redisq.Queue) time.Duration {
+			t := time.Now()
+			for range n {
+				must(q.Enqueue(item))
+			}
+			return time.Since(t)
+		}},
+		{fmt.Sprintf("enqueue, %d in flight", inFlight), func(q *redisq.Queue) time.Duration {
+			t := time.Now()
+			fill(q)
+			return time.Since(t)
+		}},
+	}
+	for _, c := range []int{1, 8, 64} {
+		scenarios = append(scenarios, scenario{fmt.Sprintf("worker, concurrency %d", c), func(q *redisq.Queue) time.Duration {
+			fill(q)
+			var ran atomic.Int64
+			t := time.Now()
+			var wg sync.WaitGroup
+			for range c {
+				wg.Go(func() {
+					for {
+						_, ok, ack := q.DequeueWithAckId()
+						if !ok {
+							return
+						}
+						ran.Add(1)
+						must(q.Acknowledge(ack))
+					}
+				})
+			}
+			wg.Wait()
+			took := time.Since(t)
+			if ran.Load() != int64(n) {
+				fail(fmt.Errorf("ran %d of %d", ran.Load(), n))
+			}
+			return took
+		}})
+	}
+	fmt.Printf("# go %s, n=%d, median of %d\n", runtime.Version(), n, rounds)
+	for _, s := range scenarios {
+		rs := make([]float64, rounds)
+		for i := range rs {
+			rs[i] = round(s.body)
+		}
+		sort.Float64s(rs)
+		fmt.Printf("%-26s %8.0f jobs/s\n", s.name, rs[rounds/2])
+	}
+	check(qs.Close())
+	// leftovers of closed queues (idle sets, heartbeats)
+	opts, err := redis.ParseURL(url)
+	check(err)
+	c := redis.NewClient(opts)
+	defer c.Close()
+	ctx := context.Background()
+	iter := c.Scan(ctx, 0, "redisq:"+ns+":*", 1000).Iterator()
+	for iter.Next(ctx) {
+		check(c.Del(ctx, iter.Val()).Err())
+	}
+	check(iter.Err())
 }
 
 func must(ok bool) {
