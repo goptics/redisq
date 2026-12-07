@@ -84,3 +84,9 @@ Keys, Lua scripts (generated from Go: `src/scripts.gen.ts`), ack IDs, queue ID a
 - Handlers async; CPU work in `worker_threads`. A blocked event loop misses heartbeats, and another process runs the job again.
 
 Capacity is not supported (as Go). `JobReader` (`job(id)`) not implemented (as Go).
+
+## Performance
+
+Group commit, as Go: overlapping FIFO `enqueue` calls of one queue object go as one script call, and so do overlapping finishes (`acknowledge`, `acknowledgeResult`, `reject`, `acknowledgeCancelled`). A lone call goes at once, no timer; one call in flight per kind, up to 256 items or 4 MiB. A Redis error rejects every call of that batch. Priority pushes: one call each (as Go).
+
+`npm run bench`, `npm run bench:bun`, `npm run bench:go` (Go redisq counterpart): jobs/s for enqueue and a Worker at concurrency 1, 8, 64 against one Redis. Results and caveats: `docs/typescript-port.md`, Deviations (phase 4).

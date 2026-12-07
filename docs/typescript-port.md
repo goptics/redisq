@@ -20,7 +20,7 @@ Viable. Spec `redis-storage.md` already says a TS implementation that follows it
 
 Lua: reuse Go's exact script text through a generated file (D3). No hand port.
 
-Size: Go non-test 5 654 lines [code], of which ~1 060 Lua inside raw strings [code: line count between backticks] and ~4 600 Go incl. comments. Biggest: `queue.go` 1 691 (334 Lua), `workflow.go` 1 546 (440 Lua), `outcome.go` 408, `finishbatch.go` 370 (117 Lua). TS ~2 500–3 500 [estimate: Lua generated, no group-commit leader, no goroutine plumbing].
+Size: Go non-test 5 654 lines [code], of which ~1 060 Lua inside raw strings [code: line count between backticks] and ~4 600 Go incl. comments. Biggest: `queue.go` 1 691 (334 Lua), `workflow.go` 1 546 (440 Lua), `outcome.go` 408, `finishbatch.go` 370 (117 Lua). TS ~2 500–3 500 [estimate: Lua generated, no goroutine plumbing].
 
 Compatibility line (README):
 
@@ -149,9 +149,9 @@ Go uses none: pops are non-blocking Lua; idle consumers woken by `PUBLISH` + 1 s
 | 1 | `RedisQueues`, FIFO + priority: enqueue, enqueue-once, pop, batch pop, ack, reject, len, purge (workflow-aware, below), close; sweep timer; wake `subscribe`; `wftag`; minimal Go interop helper | core contract suite green on Node + Bun vs real Redis **and** key parity (§6.3 K) **and** interop A, B, C green |
 | 2 | result ack, outcomes, cancel, pause, `queueStats`/`jobs`, instance reports | remote-job, cancel, pause integration tests; interop F, G |
 | 3 | Workflow store (after D9.1) | interop D, E (E xfail for struct/`-0`/>2^53 data) |
-| 4 | Perf: group commit (microtask batch, one call in flight; Go batch scripts already generated) | bench vs Go redisq |
+| 4 | Perf: group commit (Go `group.go`: leader runs at once, no timer, one call in flight; Go batch scripts already generated) | bench vs Go redisq |
 
-Group commit = optimisation, not contract [research, R2]. v1 uses single-item scripts (`settleOne`, one-item pop).
+Group commit = optimisation, not contract [research, R2]. Phases 1–3 used single-item push and finish scripts; phase 4 ports Go's group commit.
 
 **Purge in phase 1 is the workflow-aware form**, not a plain `DEL`. Spec 6.6: caller reads queued items + `:nacked`, collects `wf` IDs, passes their hashes and push-target queues in `KEYS`, retries ≤ 3 times when the script reports new IDs. Go does this in `purge()` [code: `workflow.go:1472-1500`]; script text comes from D3, caller loop is hand-ported. A plain `DEL` from TS on a queue Go workflows use leaves those workflows waiting forever. Go falls back to `DEL` only when the queue has no namespace/scope [code: `workflow.go:1487-1488`]; TS copies that rule.
 
@@ -360,6 +360,33 @@ Built differently from §4 or Go; behaviour on the wire unchanged.
 - Record: zero and empty fields absent (Go `omitempty`), `deps` absent when empty, `resultSize` in UTF-8 bytes.
 - `wftag`: Go redisq checks it in Lua only (generated); nothing to port. Core gap: TS `parseStoredJob` (`tagMatches`) skips Go's key folding (`"Undo"`, `ſ`, `K`) and the `undo` type check, so such an item runs as a task in TS while Lua `wfFinish` settles it as a plain job.
 - Interop E xfail (skipped tests): Go struct data, `-0`, integers past 2^53.
+
+## Deviations (phase 4)
+
+- `group.ts` = Go `group.go`. One group per queue object per kind: FIFO `enqueue` → `listPushWakeN`, `enqueue` with id → `listPushOnceN`, `acknowledge`/`acknowledgeResult`/`reject`/`acknowledgeCancelled` → `settleBatch` (`settleOne` for a lone finish). Leader sends in its own tick; callers of that tick after it go in the next call. Caps 256 items, 4 MiB (UTF-8 bytes of item, or reason + result). Priority pushes one call each (Go same).
+- Errors: a failed call rejects every caller of its batch (Go: `false` + log). Single calls rejected before too.
+- Close: a batch that starts after `close()` resolves `false` with no call (Go: `Close` cancels the context the queued call runs on). A call already in flight completes.
+- Item hint: always `""`, no hint map (ponytail). Lua decodes each item (cjson) in `settleBatch`/`settleOne`; Go passes `itemHint` read at pop. Same records. Ceiling: one cjson decode per finish on Redis; a JS hint would parse each item a second time on the event loop (the core already parses it).
+- Pop: no change. Phase 1 already ports Go's `popLen` choice (`*AckPopOneLen` for 1, `*AckPop` batch) and the spent-budget retry.
+
+### Bench
+
+`npm run bench` (Node), `bench:bun`, `bench:go` (`internal/tsinterop bench`). jobs/s, n = 10 000, median of 3 interleaved runs each of median of 3. 2026-12-07, i7-13700 (24 threads), Linux, Redis 7.4.12 in Docker on localhost, Node 22.23.2, Bun 1.4.5, Go 1.26.2. Machine under other load (load avg ~8): ±20–30 % run to run.
+
+| scenario | Go | Node before | Node after | Bun before | Bun after |
+|---|---|---|---|---|---|
+| enqueue, sequential | 30k | 30k | 26k | 32k | 29k |
+| enqueue, 64 in flight | 463k | 235k | 430k | 186k | 545k |
+| worker, concurrency 1 | 12k | 10k | 9k | 10k | 9k |
+| worker, concurrency 8 | 26k | 31k | 25k | 29k | 20k |
+| worker, concurrency 64 | 50k | 57k | 81k | 57k | 92k |
+
+- Before = `b67f2fa` (single-item calls), after = group commit. Go code unchanged between them.
+- TS worker = varmq `Worker` (batch pops, credit dispatch), no-op handler; clock stops when `:stats` `completed` = n. Go worker = c goroutines, each `DequeueWithAckId` + `Acknowledge` (one-item pops), no varmq core.
+- Sequential and concurrency 1 take the lone path: same within noise.
+- Concurrency 8 down ~20–30 %. Likely: before, 8 same-tick `settleOne` went in one pipelined write (one round trip); now leader alone, then 7 in one `settleBatch` (two round trips). Go has the same leader rule. Not confirmed by call counts.
+- 64 in flight and concurrency 64 up ~2x: one script call per batch, Redis-bound.
+- Tried: leader on a microtask (same-tick callers join it). Enqueue 64 in flight ~800k; concurrency 8 inconclusive (24k Node and Bun). Not built: Go rule kept.
 
 ## 10. Not verified
 
