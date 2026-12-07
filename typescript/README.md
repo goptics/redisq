@@ -52,6 +52,28 @@ The core finds these by method name; a Worker or `Producer*Queue` over the queue
 - `queueStats()`, `jobs(state, offset, limit)` (`QueueInspector`): `waiting` → empty page; `cancelled` → failed records with state `cancelled`.
 - `RedisQueues` is an `InstanceRegistry`: `reportInstance`, `removeInstance`, `instances()` (Redis clock: `beatAt`, `lost` past 3 intervals). Records snake_case, Go key order: Go and TS read each other's.
 
+## Workflows
+
+```ts
+import { Workflow } from "@goptics/varmq"
+
+// Go NewWorkflowStore: registered by scope (address, db, namespace), so workers find it
+const store = await qs.workflowStore({ resultLimit: 64 * 1024, retention: 7 * 24 * 3_600_000 })
+const q = worker.withQueue(emails)
+const wf = new Workflow(store, { id: "order-42" })
+const pay = wf.add("pay", q, { to: "a@example.com" }).undo(q, { to: "refund@example.com" })
+wf.add("ship", q, { to: "ship@example.com" }).after(pay)
+await wf.submit()
+await wf.wait()
+```
+
+- Same keys, scripts and `t:<task>` bytes as Go `WorkflowStore` (spec 1.10.1): a workflow Go submits runs on TS workers and the reverse; `record` reads the same from both sides.
+- One store per scope per process (`ScopeRegisteredError`); make it in every process that runs, submits or lists workflows of the scope. `qs.close()` unregisters it; `store.close()` alone does too.
+- `resultLimit` (UTF-8 bytes, default 64 KiB): a bigger result fails the task. `retention` (ms, default 7 days): how long an ended workflow is kept. Purge on any queue of the scope uses this retention.
+- `WorkflowInspector`, `WorkflowKeyLister`, `WorkflowCounter`: `workflows`, `workflowKeys`, `workflowCounts` (heals the states index at most once per 30 s). Each queue's sweep trims old index entries (at most once per 50 s per store).
+- A consumer with no registered store for a task's scope holds the task unrun and unacked: the visibility timeout hands it back.
+- Plan hash across languages: equal only for data both encoders write the same (sorted object keys, no `-0`, integers within 2^53). Go structs marshal in field order: a resubmit of such a workflow from TS is `WorkflowExistsError`.
+
 ## Go interop
 
 Keys, Lua scripts (generated from Go: `src/scripts.gen.ts`), ack IDs, queue ID and scope ID match Go redisq. `tests/interop.test.ts` checks it against Go on every CI run.
@@ -61,4 +83,4 @@ Keys, Lua scripts (generated from Go: `src/scripts.gen.ts`), ack IDs, queue ID a
 - Every process on a queue runs the same storage spec version.
 - Handlers async; CPU work in `worker_threads`. A blocked event loop misses heartbeats, and another process runs the job again.
 
-Not yet: workflow store. Capacity is not supported (as Go). `JobReader` (`job(id)`) not implemented (as Go).
+Capacity is not supported (as Go). `JobReader` (`job(id)`) not implemented (as Go).

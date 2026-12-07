@@ -350,6 +350,17 @@ Built differently from §4 or Go; behaviour on the wire unchanged.
 - `jobs("cancelled")`: filters `:failed` records, page after the filter, at most 50 000 records read per call. Completed and failed records carry `result` decoded and `resultSize` (of the re-encoded value); Go `Jobs` leaves `result` out.
 - `onError` option on `RedisQueues`: one sink for background errors (Go logs).
 
+## Deviations (phase 3)
+
+- Layout: `workflow.ts` holds the store and the live-queue map (Go `liveQueues`); `scored`/`fields` moved there from `queues.ts`. Purge shares its target reads.
+- `qs.workflowStore()` is async (Go `NewWorkflowStore` sync); `store.close()` unregisters (Go `Close`).
+- Plan hash: the core computes it (`Workflow.plan`); the store passes `plan.hash` through, as Go.
+- Heal: only from `workflowCounts`, 30 s gate (Go same); not on the 1 s timer. Index trim rides each queue's sweep every 60 ticks, 50 s gate per store (Go same).
+- `finishTask` settles on the store's connection, not the live queue object's (Go `q.client`); retention still from the live object, else Go defaults. Errors go to `onError` (Go logs).
+- Record: zero and empty fields absent (Go `omitempty`), `deps` absent when empty, `resultSize` in UTF-8 bytes.
+- `wftag`: Go redisq checks it in Lua only (generated); nothing to port. Core gap: TS `parseStoredJob` (`tagMatches`) skips Go's key folding (`"Undo"`, `ſ`, `K`) and the `undo` type check, so such an item runs as a task in TS while Lua `wfFinish` settles it as a plain job.
+- Interop E xfail (skipped tests): Go struct data, `-0`, integers past 2^53.
+
 ## 10. Not verified
 
 - node-redis major version facts (v6, RESP3 default), Bun 1.4 Redis features, package sizes [research, R3].
