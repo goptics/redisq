@@ -23,7 +23,7 @@ import { recordJob, rowJob, validJSON } from "./inspect.ts"
 import { Outcomes } from "./outcome.ts"
 import type { Report } from "./queues.ts"
 import { multi, run, type Arg, type Client } from "./script.ts"
-import { defaultRetention as wfRetention, storeOf, targetKeys, targetsEach, untrack, week, wfTries } from "./workflow.ts"
+import { storeOf, targetKeys, targetsEach, untrack, week, wfTries } from "./workflow.ts"
 
 /**
  * Per-queue options, all times in ms. Defaults are Go redisq's (queue.go
@@ -895,7 +895,7 @@ export class RedisQueue
       await c.sendCommand(["DEL", ...del])
       return
     }
-    const ret = storeOf(this.host.scope)?.retention ?? wfRetention // no store in this process: Go's default
+    const ret = storeOf(this.host.scope)?.retention ?? defaultFailedRetention.age // no store in this process: Go's default
     let ids: string[] = []
     // push targets per workflow ID, kept across tries: t: never changes
     const known = new Map<string, Array<[string, string]>>()
