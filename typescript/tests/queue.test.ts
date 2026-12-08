@@ -422,7 +422,7 @@ describe("redisq adapter", () => {
       const t0 = Date.now()
       await assert.rejects(qs.close(), /timed out/)
       const took = Date.now() - t0
-      assert.ok(took >= 2_900 && took < 6_000, `close took ${took} ms`)
+      assert.ok(took >= 2_900 && took < 3_900, `close took ${took} ms`)
     } finally {
       await raw.sendCommand(["CLIENT", "UNPAUSE"])
     }
