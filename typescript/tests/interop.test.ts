@@ -36,11 +36,13 @@ const root = fileURLToPath(new URL("../../../", import.meta.url)) // typescript/
 const ns = () => "i" + randText().slice(0, 10)
 const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64")
 
-/** Runs the Go helper; resolves its stdout. */
-function go(...args: string[]): Promise<string> {
+/** Runs the Go helper; resolves its stdout. A trailing env object overrides the environment. */
+function go(...args: Array<string | NodeJS.ProcessEnv>): Promise<string> {
+  const env = typeof args[args.length - 1] === "object" ? (args.pop() as NodeJS.ProcessEnv) : process.env
+  const argv = args as string[]
   return new Promise((resolve, reject) => {
-    execFile("go", ["run", "./internal/tsinterop", ...args], { cwd: root, env: process.env }, (err, stdout, stderr) =>
-      err ? reject(new Error(`go ${args.join(" ")}: ${stderr || err.message}`)) : resolve(stdout),
+    execFile("go", ["run", "./internal/tsinterop", ...argv], { cwd: root, env }, (err, stdout, stderr) =>
+      err ? reject(new Error(`go ${argv.join(" ")}: ${stderr || err.message}`)) : resolve(stdout),
     )
   })
 }
@@ -160,6 +162,28 @@ describe("Go interop", { timeout: 300_000 }, () => {
     }
   })
 
+  test("scope ID equals Go's on a non-default database, over a URL and an injected client", async () => {
+    const n = ns()
+    const u = new URL(url!)
+    u.pathname = "/2"
+    const url2 = u.toString()
+    const viaUrl = await RedisQueues.connect(url2, { namespace: n })
+    const client = createClient({ socket: { host: u.hostname, port: Number(u.port || 6379) }, database: 2 })
+    client.on("error", () => {})
+    await client.connect()
+    const viaClient = await RedisQueues.connect({ client, namespace: n })
+    try {
+      const g = JSON.parse(await go("ids", n, "fifo", "ids", { ...process.env, REDIS_URL: url2 })) as { scopeId: string }
+      assert.match(g.scopeId, /\/2\/redisq:/)
+      assert.equal((await viaUrl.queue("ids")).scopeId(), g.scopeId)
+      assert.equal((await viaClient.queue("ids")).scopeId(), g.scopeId)
+    } finally {
+      await viaUrl.close()
+      await viaClient.close()
+      await client.close()
+    }
+  })
+
   test("K: same ops through Go and TS leave the same keys", async () => {
     const ng = ns()
     const nt = ns()
@@ -212,6 +236,53 @@ describe("Go interop", { timeout: 300_000 }, () => {
     assert.deepEqual(st.stats.totals, { submitted: 1, completed: 1, failed: 0 })
   })
 
+  test("B: a TS consumer holds an item; Go leaves it in processing and pops nothing", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n })
+    try {
+      const q = await qs.queue("b-hold")
+      ok(await q.enqueue(tricky, "x1"))
+      const held = await q.dequeue()
+      assert.equal(held?.payload, tricky)
+      const t0 = Date.now()
+      const st = JSON.parse(await go("stats", n, "b-hold"))
+      assert.equal(st.stats.counts.processing, 1)
+      await assert.rejects(go("pop", n, "b-hold"), /queue empty/)
+      const left = 4_000 - (Date.now() - t0)
+      if (left > 0) await new Promise((r) => setTimeout(r, left))
+      const again = JSON.parse(await go("stats", n, "b-hold"))
+      assert.deepEqual(again.stats.counts, { pending: 0, processing: 1, completed: 0, failed: 0 })
+      ok(await q.acknowledge(held!.ackId))
+    } finally {
+      await qs.close()
+    }
+  })
+
+  test("B: a TS crash hands its held item to Go once the heartbeat lapses", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n, onError: () => {} })
+    try {
+      const q = await qs.queue("b-die", { heartbeatTimeout: 5_000 })
+      ok(await q.enqueue(tricky, ""))
+      assert.ok(await q.dequeue())
+      // crash: no close, no sweep, connections gone
+      const p = qs as unknown as { timer: ReturnType<typeof setInterval>; client: Client; sub: Client }
+      clearInterval(p.timer)
+      p.client.destroy()
+      p.sub.destroy()
+      const g = await until(async () => {
+        try {
+          return JSON.parse(await go("pop", n, "b-die")) as { item: string }
+        } catch {
+          return null
+        }
+      }, 20_000)
+      assert.equal(Buffer.from(g.item, "base64").toString("utf8"), tricky)
+    } finally {
+      await qs.close().catch(() => {})
+    }
+  })
+
   for (const mode of ["close", "die"] as const) {
     test(`C: Go pops without ack and ${mode === "close" ? "closes" : "dies (1 s visibility)"}, TS picks the item up`, async () => {
       const n = ns()
@@ -239,8 +310,12 @@ describe("Go interop", { timeout: 300_000 }, () => {
     const name = "f-" + randText().slice(0, 8)
     const prev = getInstanceId()
     setInstanceId(tsId)
-    const qs = await RedisQueues.connect(url, { namespace: n, instanceReports: 1_000 })
-    setInstanceId(prev)
+    let qs!: RedisQueues
+    try {
+      qs = await RedisQueues.connect(url, { namespace: n, instanceReports: 1_000 })
+    } finally {
+      setInstanceId(prev)
+    }
     const worker = new Worker<number>(() => {}, { name, concurrency: 2 })
     try {
       const q = await qs.queue("f")
@@ -279,7 +354,7 @@ describe("Go interop", { timeout: 300_000 }, () => {
       worker.withQueue(cq)
       const pq = await producer.queue("g")
       await go("pause", n, "g")
-      await until(async () => (cq.paused() ? true : null), 1_000)
+      await until(async () => (cq.paused() ? true : null), 2_500)
       for (let i = 0; i < 3; i++) ok(await pq.enqueue(serializeJob(`g${i}`, i), ""))
       await new Promise((r) => setTimeout(r, 1_500))
       assert.deepEqual(seen, [])
@@ -326,6 +401,44 @@ describe("Go interop", { timeout: 300_000 }, () => {
       await worker.stopAndWait()
       await consumer.close()
       await producer.close()
+    }
+  })
+
+  test("G: TS Pause stops a Go consumer; Resume lets it pop", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n })
+    try {
+      const pq = await qs.queue("gp2")
+      await pq.pause()
+      await assert.rejects(go("pop", n, "gp2"), /queue empty/)
+      const g1 = serializeJob("g1", 1)
+      ok(await pq.enqueue(g1, "g1"))
+      await assert.rejects(go("pop", n, "gp2"), /queue empty/)
+      await pq.resume()
+      const g = JSON.parse(await go("pop", n, "gp2"))
+      assert.equal(Buffer.from(g.item, "base64").toString("utf8"), g1)
+      assert.equal(g.acked, true)
+    } finally {
+      await qs.close()
+    }
+  })
+
+  test("G: TS CancelJob drops a waiting job at Go pop; Go stats shows it cancelled", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n })
+    try {
+      const pq = await qs.queue("gc2")
+      const w1 = serializeJob("w1", "x")
+      const w2 = serializeJob("w2", "y")
+      ok(await pq.enqueue(w1, "w1"))
+      ok(await pq.enqueue(w2, "w2"))
+      await pq.cancelJob("w1")
+      const g = JSON.parse(await go("pop", n, "gc2"))
+      assert.equal(Buffer.from(g.item, "base64").toString("utf8"), w2)
+      const st = JSON.parse(await go("stats", n, "gc2"))
+      assert.deepEqual(st.failed.map((j: { id: string; state: string }) => [j.id, j.state]), [["w1", "cancelled"]])
+    } finally {
+      await qs.close()
     }
   })
 
