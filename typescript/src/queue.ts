@@ -40,6 +40,8 @@ export interface QueueOptions {
   completedRetention?: Retention
   /** Failed Job Records kept. Default 10_000 for 7 days. Go SetFailedRetention. */
   failedRetention?: Retention
+  /** TTL a push sets on the queue key (ms), 0 = none. Go SetExpiration. */
+  expiration?: number
 }
 
 export interface Retention {
@@ -78,6 +80,10 @@ const cancelScan = 50_000 // failed records one jobs("cancelled") call reads at 
 
 const base32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 
+/** Go newQueueBase retentions; workflow.ts uses them for a queue with no live object. */
+export const defaultCompletedRetention: Retention = { most: -1, age: 0 }
+export const defaultFailedRetention: Retention = { most: 10_000, age: week }
+
 /** Go crypto/rand.Text: 26 base32 chars, 130 random bits. */
 export function randText(): string {
   let s = ""
@@ -107,6 +113,13 @@ const bytes = (s: string) => Buffer.byteLength(s)
 const refused = (batch: unknown[]) => Promise.resolve(batch.map(() => false))
 
 const ms = (n: number) => Math.max(0, Math.floor(n))
+
+/** An option given must be a finite number of ms at least 0. */
+function checkMs(name: string, v: number | undefined): void {
+  if (v !== undefined && !(Number.isFinite(v) && v >= 0)) {
+    throw new Error(`redisq: ${name} ${v} must be a finite number of ms at least 0`)
+  }
+}
 
 /**
  * FIFO queue on Redis (Go redisq Queue): acknowledged pops, heartbeats,
@@ -139,6 +152,7 @@ export class RedisQueue
   /** @internal heartbeat timeout, s; 0 = off */
   readonly hbt: number
   protected readonly window: number // ms
+  protected readonly expiration: number // ms
   private readonly keepCompleted: Retention
   private readonly keepFailed: Retention
   private readonly listeners: Array<(action: string) => void> = []
@@ -187,17 +201,26 @@ export class RedisQueue
     this.donePrefix = base + ":done:"
     this.control = base + ":control"
     this.outcomes = new Outcomes(host, base + ":jobs", this.donePrefix, this.onMessage)
+    checkMs("visibilityTimeout", opts.visibilityTimeout)
+    checkMs("heartbeatTimeout", opts.heartbeatTimeout)
+    checkMs("dedupWindow", opts.dedupWindow)
+    checkMs("expiration", opts.expiration)
+    checkMs("completedRetention.most", opts.completedRetention?.most)
+    checkMs("completedRetention.age", opts.completedRetention?.age)
+    checkMs("failedRetention.most", opts.failedRetention?.most)
+    checkMs("failedRetention.age", opts.failedRetention?.age)
     this.vt = ms(opts.visibilityTimeout ?? 300_000) / 1000
     const hb = opts.heartbeatTimeout ?? 30_000
     this.hbt = hb > 0 ? Math.max(hb, minHeartbeat) / 1000 : 0
     const dw = opts.dedupWindow ?? 300_000
     this.window = dw > 0 ? Math.max(1, Math.floor(dw)) : 0
+    this.expiration = ms(opts.expiration ?? 0)
     this.keepCompleted = opts.completedRetention
       ? { most: ms(opts.completedRetention.most), age: ms(opts.completedRetention.age) }
-      : { most: -1, age: 0 }
+      : defaultCompletedRetention
     this.keepFailed = opts.failedRetention
       ? { most: ms(opts.failedRetention.most), age: ms(opts.failedRetention.age) }
-      : { most: 10_000, age: week }
+      : defaultFailedRetention
   }
 
   /** @internal subscribes the wake channel (presence) and :control, then sweeps once, as Go start(). */
@@ -275,14 +298,14 @@ export class RedisQueue
 
   /** Go pushBatch: listPushWakeN for items, pushed in order. */
   private async pushBatch(items: string[]): Promise<boolean[]> {
-    await run(this.host.client, "listPushWakeN", [this.base, this.k("idle"), this.k("stats")], [0, this.wakePrefix, ...items])
+    await run(this.host.client, "listPushWakeN", [this.base, this.k("idle"), this.k("stats")], [this.expiration, this.wakePrefix, ...items])
     return items.map(() => true)
   }
 
   /** Go pushOnceBatch: listPushOnceN for items, same outcome as one by one in order. */
   private async pushOnceBatch(items: Array<[string, string]>): Promise<boolean[]> {
     const keys = [this.base, this.k("idle"), this.k("stats"), this.k("cancelled"), this.k("jobs"), this.k("completed"), this.k("failed")]
-    const args: Arg[] = [0, this.wakePrefix, this.window]
+    const args: Arg[] = [this.expiration, this.wakePrefix, this.window]
     for (const [id, data] of items) {
       keys.push(this.k("dedup:" + id))
       args.push(id, data)
@@ -961,10 +984,10 @@ export class RedisPriorityQueue extends RedisQueue implements IDistributedPriori
     const keys = [this.base, this.k("seq"), this.k("idle"), this.k("stats")]
     const c = this.host.client
     if (id === "") {
-      await run(c, "zsetPushWake", keys, [payload, 0, priority, this.wakePrefix])
+      await run(c, "zsetPushWake", keys, [payload, this.expiration, priority, this.wakePrefix])
     } else {
       const once = [...keys, this.k("cancelled"), this.k("jobs"), this.k("completed"), this.k("failed"), this.k("dedup:" + id)]
-      await run(c, "zsetPushWakeOnce", once, [payload, 0, priority, this.wakePrefix, id, this.window])
+      await run(c, "zsetPushWakeOnce", once, [payload, this.expiration, priority, this.wakePrefix, id, this.window])
     }
     return true
   }

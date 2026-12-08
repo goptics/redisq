@@ -23,7 +23,7 @@ import type {
   WorkflowStore,
 } from "@goptics/varmq"
 import { validJSON } from "./inspect.ts"
-import type { Retention, RedisQueue } from "./queue.ts"
+import { defaultCompletedRetention, defaultFailedRetention, type Retention, type RedisQueue } from "./queue.ts"
 import type { Report } from "./queues.ts"
 import { multi, run, type Client } from "./script.ts"
 
@@ -52,9 +52,6 @@ export const wfTries = 3
 const healGap = 30_000
 const trimGap = 50_000
 const trimMost = 1000
-// Go newQueueBase retention, for a queue with no live object in this process
-const bareCompleted: Retention = { most: -1, age: 0 }
-const bareFailed: Retention = { most: 10_000, age: week }
 
 /** Workflow states in score order: the states ZSET score is index + 1 (Go wfStates). */
 const wfStates: WorkflowState[] = ["running", "completed", "failed", "compensating", "compensated", "compensation_failed", "cancelled"]
@@ -384,7 +381,7 @@ export class RedisWorkflowStore implements WorkflowStore, WorkflowInspector, Wor
     ) {
       return `queue ${JSON.stringify(id)} is not a queue of scope ${this.scope}`
     }
-    return { base: id, keep: (done) => (done ? bareCompleted : bareFailed) }
+    return { base: id, keep: (done) => (done ? defaultCompletedRetention : defaultFailedRetention) }
   }
 
   // ---- cancel, runnable, results (spec 6.11, 6.12)

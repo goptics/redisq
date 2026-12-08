@@ -126,6 +126,28 @@ describe("redisq adapter", () => {
     }
   })
 
+  test("queue options must be finite numbers of ms at least 0", async () => {
+    const qs = await RedisQueues.connect(url, { namespace: ns() })
+    try {
+      for (const o of [
+        { heartbeatTimeout: NaN },
+        { heartbeatTimeout: -1 },
+        { visibilityTimeout: Infinity },
+        { dedupWindow: -1 },
+        { expiration: NaN },
+        { expiration: -1 },
+        { completedRetention: { most: 1, age: NaN } },
+        { failedRetention: { most: -1, age: 0 } },
+      ]) {
+        await assert.rejects(qs.queue("badopt", o), /finite number/)
+      }
+      const q = await qs.queue("badopt", { heartbeatTimeout: 0, expiration: 0 })
+      assert.equal(q.hbt, 0)
+    } finally {
+      await qs.close()
+    }
+  })
+
   test("priority order, batch pop, partial ack, purge", async () => {
     const qs = await RedisQueues.connect(url, { namespace: ns() })
     try {
@@ -212,6 +234,19 @@ describe("redisq adapter", () => {
       const pq = await qs.priorityQueue("order")
       await Promise.all([pq.cancelJob("pa"), pq.cancelJob("pb"), pq.enqueueWithPriority(serializeJob("pb", 1), 0, "pb")])
       assert.equal(JSON.parse((await pq.dequeue())!.payload).id, "pb", "the push after the cancel wins")
+    } finally {
+      await qs.close()
+    }
+  })
+
+  test("expiration sets a TTL on each push", async () => {
+    const qs = await RedisQueues.connect(url, { namespace: ns() })
+    try {
+      for (const q of [await qs.queue("exp", { expiration: 60_000 }), await qs.priorityQueue("exp", { expiration: 60_000 })]) {
+        assert.equal(await q.enqueue(serializeJob("e", 1), ""), true)
+        const pttl = (await raw.sendCommand(["PTTL", q.queueId()])) as number
+        assert.ok(pttl > 0 && pttl <= 60_000, `pttl ${pttl}`)
+      }
     } finally {
       await qs.close()
     }
