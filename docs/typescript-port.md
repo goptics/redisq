@@ -200,7 +200,7 @@ Go method → TS (full table in R1 §3):
 | `WatchOutcome`, `SubscribeOutcome`, `Subscribe` | same, sync return |
 | `QueueID`, `ScopeID`, `QueueStats`, `Jobs` | `queueId()`, `scopeId()`, `queueStats()`, `jobs()` (D8h) |
 | `SetVisibilityTimeout`, `SetHeartbeatTimeout`, `SetDedupWindow`, `Set*Retention` | `qs.queue(name, options)` |
-| `SetExpiration` | `qs.queue(name, { expiration })` (ms; 0 = none) |
+| `SetExpiration` | `qs.queue(name, { expiration })` (ms; 0 = none; negative = 0, as Go). Queue with one takes no workflow tasks, as Go. |
 | `WorkflowStore.*` | core `WorkflowStore` interface, camelCase |
 
 Rules for users (README):

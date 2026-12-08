@@ -128,23 +128,22 @@ describe("redisq adapter", () => {
     }
   })
 
-  test("queue options must be finite numbers of ms at least 0", async () => {
+  test("queue options must be finite; negative is 0 or off, as Go", async () => {
     const qs = await RedisQueues.connect(url, { namespace: ns() })
     try {
       for (const o of [
         { heartbeatTimeout: NaN },
-        { heartbeatTimeout: -1 },
         { visibilityTimeout: Infinity },
-        { dedupWindow: -1 },
+        { dedupWindow: NaN },
         { expiration: NaN },
-        { expiration: -1 },
+        { expiration: Number.MAX_VALUE },
         { completedRetention: { most: 1, age: NaN } },
-        { failedRetention: { most: -1, age: 0 } },
       ]) {
         await assert.rejects(qs.queue("badopt", o), /finite number/)
       }
-      const q = await qs.queue("badopt", { heartbeatTimeout: 0, expiration: 0 })
+      const q = await qs.queue("badopt", { heartbeatTimeout: -1, dedupWindow: -1, expiration: -1, failedRetention: { most: -1, age: -1 } })
       assert.equal(q.hbt, 0)
+      assert.equal(q.expiration, 0)
     } finally {
       await qs.close()
     }
@@ -1393,6 +1392,7 @@ describe("redisq workflow store", () => {
         ["no tasks", plan({ tasks: [] }), /has no tasks/],
         ["queue of another namespace", plan({ tasks: [tp({ queueId: o.queueId(), queue: o })] }), ScopeMismatchError],
         ["item is not an envelope", plan({ tasks: [tp({ item: "not an envelope" })] }), /item is not a JSON envelope/],
+        ["queue with an expiration", plan({ tasks: [tp({ queue: await qs.queue("e", { expiration: 1 }) })] }), /has an expiration/],
       ]
       for (const [name, p, want] of cases) {
         await assert.rejects(store.submit(p), want, name)

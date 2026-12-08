@@ -289,6 +289,10 @@ export class RedisWorkflowStore implements WorkflowStore, WorkflowInspector, Wor
     if (/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(base)) {
       throw new Error(`varmq: task ${JSON.stringify(name)}: queue key ${JSON.stringify(base)} is not valid UTF-8`)
     }
+    if ((q.expiration ?? 0) > 0) {
+      // pushes don't renew it: an expired task strands its workflow
+      throw new Error(`varmq: task ${JSON.stringify(name)}: queue ${queueId} has an expiration (SetExpiration)`)
+    }
     if (typeof item !== "string" || item[0] !== "{" || !validJSON(item)) {
       throw new Error(`varmq: task ${JSON.stringify(name)}: item is not a JSON envelope`)
     }

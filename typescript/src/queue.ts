@@ -40,7 +40,7 @@ export interface QueueOptions {
   completedRetention?: Retention
   /** Failed Job Records kept. Default 10_000 for 7 days. Go SetFailedRetention. */
   failedRetention?: Retention
-  /** TTL a push sets on the queue key (ms), 0 = none. Go SetExpiration. */
+  /** TTL a push sets on the queue key (ms), 0 = none. Go SetExpiration. A queue with one takes no workflow tasks. */
   expiration?: number
 }
 
@@ -116,10 +116,10 @@ const refused = (batch: unknown[]) => Promise.resolve(batch.map(() => false))
 
 const ms = (n: number) => Math.max(0, Math.floor(n))
 
-/** An option given must be a finite number of ms at least 0. */
+/** An option given must be finite, at most 2^53-1 (Go Duration range; Redis rejects huge TTLs after the push). Negative = 0 or off, as Go. */
 function checkMs(name: string, v: number | undefined): void {
-  if (v !== undefined && !(Number.isFinite(v) && v >= 0)) {
-    throw new Error(`redisq: ${name} ${v} must be a finite number of ms at least 0`)
+  if (v !== undefined && !(Number.isFinite(v) && v <= Number.MAX_SAFE_INTEGER)) {
+    throw new Error(`redisq: ${name} ${v} must be a finite number at most ${Number.MAX_SAFE_INTEGER}`)
   }
 }
 
@@ -154,7 +154,8 @@ export class RedisQueue
   /** @internal heartbeat timeout, s; 0 = off */
   readonly hbt: number
   protected readonly window: number // ms
-  protected readonly expiration: number // ms
+  /** @internal push TTL, ms; 0 = none */
+  readonly expiration: number
   private readonly keepCompleted: Retention
   private readonly keepFailed: Retention
   private readonly listeners: Array<(action: string) => void> = []
