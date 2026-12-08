@@ -40,8 +40,8 @@ export interface WorkflowStoreOptions {
 }
 
 // Go workflow.go constants
-/** @internal 7 days, ms: Go defaultWFRetention and the failed records' age. */
-export const week = 7 * 24 * 3_600_000
+/** @internal Go defaultWFRetention, 7 days in ms. Own literal: queue.ts import cycle, no value read at load. */
+export const defaultWFRetention = 7 * 24 * 3_600_000
 const defaultResultLimit = 64 << 10
 const maxWorkflowsScan = 10_000
 const listChunk = 200
@@ -189,7 +189,7 @@ export class RedisWorkflowStore implements WorkflowStore, WorkflowInspector, Wor
   constructor(client: Client, scope: string, prefix: string, report: Report, opts: WorkflowStoreOptions = {}) {
     const limit = opts.resultLimit ?? defaultResultLimit
     if (!Number.isSafeInteger(limit) || limit <= 0) throw new Error(`redisq: workflow result limit ${limit} must be a whole number of bytes above 0`)
-    const ret = opts.retention ?? defaultFailedRetention.age
+    const ret = opts.retention ?? defaultWFRetention
     if (!Number.isSafeInteger(ret) || ret <= 0) throw new Error(`redisq: workflow retention ${ret} must be a whole number of ms above 0`)
     this.client = client
     this.scope = scope
