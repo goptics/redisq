@@ -865,6 +865,7 @@ describe("redisq results, outcomes, cancel, pause, inspection, instances", () =>
     const name = "inst-" + randText().slice(0, 8)
     setInstanceId(id)
     await assert.rejects(RedisQueues.connect(url, { namespace: n, instanceReports: 500 }))
+    await assert.rejects(RedisQueues.connect(url, { namespace: n, instanceReports: 1500.5 }))
     const qs = await RedisQueues.connect(url, { namespace: n, instanceReports: 1_000 })
     setInstanceId(prev)
     const peer = await RedisQueues.connect(url, { namespace: n })

@@ -91,8 +91,8 @@ export class RedisQueues implements InstanceRegistry {
     const ns = opts.namespace ?? ""
     if (/[{}]/.test(ns)) throw new Error(`redisq: namespace ${JSON.stringify(ns)} must not contain '{' or '}'`)
     const every = opts.instanceReports
-    if (every !== undefined && !(every >= 1000 && every <= 60_000)) {
-      throw new Error(`redisq: instance report interval ${every} ms must be from 1_000 to 60_000`)
+    if (every !== undefined && (!Number.isInteger(every) || !(every >= 1000 && every <= 60_000))) {
+      throw new Error(`redisq: instance report interval ${every} ms must be a whole number from 1_000 to 60_000`)
     }
     const onError = opts.onError ?? ((error: Error) => console.error("redisq:", error))
     const report: Report = (error) => {
