@@ -197,6 +197,8 @@ export class RedisQueues implements InstanceRegistry {
     this.timer ??= setInterval(() => {
       this.checkLag()
       this.resubscribe()
+      // closed client (e.g. the app called quit first): Go stops on ErrClosed, no error flood
+      if (!this.client.isOpen) return
       for (const q of this.queues) {
         q.tick().catch(this.report)
         q.nudge().catch(this.report)

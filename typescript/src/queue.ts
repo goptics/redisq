@@ -172,6 +172,7 @@ export class RedisQueue
     return this.hbt > 0 && (this.beating || this.claims.size > 0)
   }
   private ticking = false
+  private nudging = false
   private ticks = 0
   protected closed = false
   private closing: Promise<void> | null = null
@@ -597,9 +598,14 @@ export class RedisQueue
 
   /** @internal Go nudge: pokes this consumer while items wait; rejoins idle when empty. */
   async nudge(): Promise<void> {
-    if (this.closed || !this.consumer) return
-    const n = (await run(this.host.client, "nudge", [this.base, this.k("idle")], [this.lenCmd, this.ackPrefix, this.idle ? "1" : "0"])) as number
-    if (n > 0) this.broadcast("enqueued")
+    if (this.closed || !this.consumer || this.nudging) return
+    this.nudging = true
+    try {
+      const n = (await run(this.host.client, "nudge", [this.base, this.k("idle")], [this.lenCmd, this.ackPrefix, this.idle ? "1" : "0"])) as number
+      if (n > 0) this.broadcast("enqueued")
+    } finally {
+      this.nudging = false
+    }
   }
 
   // ---- outcomes (Go outcome.go, spec 6.13)
