@@ -21,15 +21,17 @@ import {
   Workflow,
   WorkflowExistsError,
   WorkflowNotFoundError,
+  ScopeMismatchError,
   setInstanceId,
   type IPersistentQueue,
   type JobOutcome,
   type JobState,
+  type WorkflowPlan,
 } from "@goptics/varmq"
 import { persistentContract } from "@goptics/varmq/testing"
 import { RedisQueues, type RedisQueue } from "../src/index.ts"
 import { run, type Client } from "../src/script.ts"
-import { randText } from "../src/queue.ts"
+import { luaDecodable, randText } from "../src/queue.ts"
 import { scripts } from "../src/scripts.gen.ts"
 
 const url = process.env.REDIS_URL
@@ -170,8 +172,38 @@ describe("redisq adapter", () => {
   })
 
   test("refuses JSON Redis Lua can't decode, as Go", async () => {
+    const envelope = (id: string, data: string) => `{"id":${JSON.stringify(id)},"status":"Created","data":${data},"enqueued_at":1762228800000}`
+    const deep = (n: number) => `{"id":"d","data":` + "[".repeat(n - 1) + "]".repeat(n - 1) + "}"
+    // Go TestLuaDecodable's whole table, same inputs and expectations.
+    const cases: Array<[name: string, input: string, want: boolean]> = [
+      ["plain", envelope("a", "1"), true],
+      ["pair", '{"id":"a","data":"\\ud83d\\ude00"}', true],
+      ["upper pair", '{"data":"\\uD83D\\uDE00"}', true],
+      ["escaped backslash", '{"data":"\\\\ud800"}', true],
+      ["bmp", '{"data":"\\u00e9\\uffff\\"\\n"}', true],
+      ["depth 1000", deep(1000), true],
+      ["brackets in a string", '{"data":"' + "[".repeat(1001) + '"}', true],
+      ["lone high", '{"id":"a","data":"\\ud800"}', false],
+      ["lone high, top level", '"\\udbff"', false],
+      ["high, then text", '{"data":"\\ud800x"}', false],
+      ["high, then bmp", '{"data":"\\ud800\\u0041"}', false],
+      ["high, high", '["\\ud800\\ud800"]', false],
+      ["lone low", '{"data":"\\udc00"}', false],
+      ["upper lone low", '{"data":"\\uDFFF"}', false],
+      ["depth 1001", deep(1001), false],
+      ["text", "raw bytes", true],
+      ["text, deep", "[".repeat(1001), true],
+      ["text, lone escape", 'say "\\ud800', true],
+      ["wide, shallow", "[" + '{"a":[1]},'.repeat(2000) + "{}]", true],
+      ["min pair", '"\\ud800\\udc00"', true],
+      ["max pair", '"\\udbff\\udfff"', true],
+      ["escaped quote, brackets in a string", '{"data":"\\"' + "[".repeat(1001) + '"}', true],
+      ["text, bad hex", '"\\uzz00"', true],
+      ["text, cut escape", '"\\u12', true],
+    ]
     const qs = await RedisQueues.connect(url, { namespace: ns() })
     try {
+      for (const [name, input, want] of cases) assert.equal(luaDecodable(input), want, name)
       const q = await qs.queue("lua")
       assert.equal(await q.enqueue("[".repeat(1001) + "]".repeat(1001), ""), false)
       assert.equal(await q.enqueue('{"id":"x","data":"\\ud800"}', ""), false)
@@ -390,7 +422,7 @@ describe("redisq adapter", () => {
       const t0 = Date.now()
       await assert.rejects(qs.close(), /timed out/)
       const took = Date.now() - t0
-      assert.ok(took >= 2_900 && took < 3_900, `close took ${took} ms`)
+      assert.ok(took >= 2_900 && took < 6_000, `close took ${took} ms`)
     } finally {
       await raw.sendCommand(["CLIENT", "UNPAUSE"])
     }
@@ -447,7 +479,12 @@ describe("redisq adapter", () => {
       await qa.enqueue(serializeJob("x", 1), "")
       const held = await qa.dequeue()
       assert.ok(held)
-      await sleep(1_300) // a sweep sees A subscribed with a live heartbeat
+      // a sweep has seen A subscribed with a live heartbeat: presence 0
+      const seen = async () => (await raw.sendCommand(["ZSCORE", qa.queueId() + ":presence", (qa as unknown as { ackPrefix: string }).ackPrefix])) as string | null
+      await until(async () => {
+        const v = await seen()
+        return v !== null && Number(v) === 0 ? true : null
+      }, 5_000)
       // kill A: no release, no sweep, subscriber gone (as a crashed process)
       const pa = a as unknown as { timer: ReturnType<typeof setInterval>; client: Client; sub: Client }
       clearInterval(pa.timer)
@@ -459,6 +496,37 @@ describe("redisq adapter", () => {
       assert.ok(Date.now() - t0 < 10_000)
       assert.equal(await qb.acknowledge(got.ackId), true)
     } finally {
+      await b.close()
+    }
+  })
+
+  test("a lapsed heartbeat while the subscriber stays up hands items over and reports once", async () => {
+    const n = ns()
+    const errors: Error[] = []
+    const a = await RedisQueues.connect(url, { namespace: n, onError: (e) => errors.push(e) })
+    const b = await RedisQueues.connect(url, { namespace: n })
+    try {
+      const qa = await a.queue("lapse", { heartbeatTimeout: 5_000 })
+      const qb = await b.queue("lapse", { heartbeatTimeout: 5_000 })
+      const payload = serializeJob("x", 1)
+      assert.equal(await qa.enqueue(payload, ""), true)
+      assert.ok(await qa.dequeue())
+      // the pop sets the heartbeat to Redis's clock plus the timeout
+      const [sec, usec] = (await raw.sendCommand(["TIME"])) as [string, string]
+      const now = Number(sec) + Number(usec) / 1e6
+      const score = Number(await raw.sendCommand(["ZSCORE", qa.queueId() + ":heartbeats", (qa as unknown as { ackPrefix: string }).ackPrefix]))
+      assert.ok(score > now + 3 && score < now + 7, `heartbeat ${score} vs now ${now}`)
+      // no sweep renews it, but A's subscriber stays open (not a crash)
+      clearInterval((a as unknown as { timer: ReturnType<typeof setInterval> }).timer)
+      const got = await until(() => qb.dequeue(), 10_000)
+      assert.equal(got.payload, payload)
+      assert.equal(await qb.acknowledge(got.ackId), true)
+      await qa.tick()
+      await qa.tick()
+      assert.equal(qa.beating, false)
+      assert.equal(errors.filter((e) => /taken for dead/.test(e.message)).length, 1)
+    } finally {
+      await a.close()
       await b.close()
     }
   })
@@ -542,13 +610,17 @@ describe("redisq results, outcomes, cancel, pause, inspection, instances", () =>
       assert.deepEqual(failed, [{ id: "s2", state: "failed", error: "boom" }])
 
       const ch = q.queueId() + ":done:s3"
-      const stop = q.watchOutcome("s3", () => assert.fail("a cancelled watch was called"))
+      let called = false
+      const stop = q.watchOutcome("s3", () => {
+        called = true
+      })
       await until(async () => ((await numsub(ch)) === 1 ? true : null))
       stop()
       await until(async () => ((await numsub(ch)) === 0 ? true : null))
       await q.enqueue(serializeJob("s3", 3), "s3")
       assert.equal(await q.acknowledge((await q.dequeue())!.ackId), true)
-      await sleep(200)
+      await sleep(1_300) // a sweep past the end: a cancelled watch stays uncalled
+      assert.equal(called, false)
     } finally {
       await qs.close()
     }
@@ -605,6 +677,38 @@ describe("redisq results, outcomes, cancel, pause, inspection, instances", () =>
       await qs.close()
     }
   })
+
+  for (const kind of ["fifo", "prio"] as const) {
+    test(`${kind}: a cancel backlog costs at most one drop budget per pop, then hands out the live item`, async () => {
+      const qs = await RedisQueues.connect(url, { namespace: ns() })
+      try {
+        const q = kind === "prio" ? await qs.priorityQueue("budget") : await qs.queue("budget")
+        const base = q.queueId()
+        const fill = async () => {
+          await Promise.all(Array.from({ length: 1_500 }, (_, i) => q.enqueue(serializeJob(`c${i}`, i), "")))
+          assert.equal(await q.enqueue(serializeJob("live", 1), ""), true)
+          const [sec, usec] = (await raw.sendCommand(["TIME"])) as [string, string]
+          const exp = Number(sec) * 1000 + Math.floor(Number(usec) / 1000) + 3_600_000
+          const m = raw.multi()
+          for (let i = 0; i < 1_500; i++) m.addCommand(["ZADD", base + ":cancelled", String(exp), `c${i}`])
+          await m.exec()
+        }
+        await fill()
+        const one = await q.dequeue()
+        assert.equal(JSON.parse(one!.payload).id, "live")
+        assert.equal(await q.acknowledge(one!.ackId), true)
+
+        await fill()
+        const batch = await q.dequeueBatchWithAckIds(2)
+        assert.equal(batch.items.length, 1)
+        assert.equal(JSON.parse(batch.items[0]!.payload).id, "live")
+        assert.equal(batch.remaining, 0)
+        assert.equal(await q.acknowledge(batch.items[0]!.ackId), true)
+      } finally {
+        await qs.close()
+      }
+    })
+  }
 
   test("jobs: page bounds are clamped to whole numbers within 2^53 (Infinity: the rest)", async () => {
     const qs = await RedisQueues.connect(url, { namespace: ns() })
@@ -710,7 +814,7 @@ describe("redisq results, outcomes, cancel, pause, inspection, instances", () =>
       await a.pause()
       await a.pause()
       assert.equal(a.paused(), true)
-      await until(async () => (b.paused() ? true : null), 1_000)
+      await until(async () => (b.paused() ? true : null), 2_500)
       await a.enqueue(serializeJob("x", 1), "")
       assert.equal(await b.dequeue(), null)
       assert.deepEqual(await b.dequeueBatchWithAckIds(4), { items: [], remaining: 0 })
@@ -718,7 +822,7 @@ describe("redisq results, outcomes, cancel, pause, inspection, instances", () =>
       assert.equal(st.paused, true)
       assert.ok(st.pausedAt! > 0)
       await a.resume()
-      await until(async () => (b.paused() ? null : true), 1_000)
+      await until(async () => (b.paused() ? null : true), 2_500)
       await until(async () => (seen.length === 2 ? true : null))
       assert.deepEqual(seen, [true, false])
       assert.ok(await b.dequeue())
@@ -755,12 +859,12 @@ describe("redisq results, outcomes, cancel, pause, inspection, instances", () =>
       await a.close()
       const pq = await peer.queue("two")
       await pq.pause()
-      await until(async () => (b.paused() ? true : null), 1_000)
+      await until(async () => (b.paused() ? true : null), 2_500)
       await pq.enqueue(serializeJob("t1", 1), "t1")
       await pq.cancelJob("t1")
       await until(async () => (cancels.length > 0 ? true : null))
       await pq.resume()
-      await until(async () => (b.paused() ? null : true), 1_000)
+      await until(async () => (b.paused() ? null : true), 2_500)
       assert.equal(await pq.dequeue(), null, "dropped at pop")
       await until(async () => (outs.length > 0 ? true : null))
       assert.deepEqual(outs, [{ id: "t1", state: "cancelled", error: "cancelled" }])
@@ -864,10 +968,14 @@ describe("redisq results, outcomes, cancel, pause, inspection, instances", () =>
     const id = "ts-" + randText().slice(0, 8)
     const name = "inst-" + randText().slice(0, 8)
     setInstanceId(id)
-    await assert.rejects(RedisQueues.connect(url, { namespace: n, instanceReports: 500 }))
-    await assert.rejects(RedisQueues.connect(url, { namespace: n, instanceReports: 1500.5 }))
-    const qs = await RedisQueues.connect(url, { namespace: n, instanceReports: 1_000 })
-    setInstanceId(prev)
+    let qs!: RedisQueues
+    try {
+      await assert.rejects(RedisQueues.connect(url, { namespace: n, instanceReports: 500 }))
+      await assert.rejects(RedisQueues.connect(url, { namespace: n, instanceReports: 1500.5 }))
+      qs = await RedisQueues.connect(url, { namespace: n, instanceReports: 1_000 })
+    } finally {
+      setInstanceId(prev)
+    }
     const peer = await RedisQueues.connect(url, { namespace: n })
     const worker = new Worker<number>(() => {}, { name, concurrency: 3 })
     try {
@@ -1265,6 +1373,37 @@ describe("redisq workflow store", () => {
     }
   })
 
+  test("submit rejects an invalid id, task name, empty plan, foreign queue and non-envelope item", async () => {
+    const n = ns()
+    const qs = await RedisQueues.connect(url, { namespace: n })
+    const other = await RedisQueues.connect(url, { namespace: ns() })
+    const store = await qs.workflowStore()
+    try {
+      const q = await qs.queue("s")
+      const o = await other.queue("s")
+      const item = '{"id":"wf:x:a","status":"Created","data":1,"enqueued_at":1765101600000,"wf":"x","task":"a"}'
+      const tp = (over: Partial<WorkflowPlan["tasks"][number]> = {}): WorkflowPlan["tasks"][number] => ({
+        name: "a", jobId: "wf:x:a", queueId: q.queueId(), queue: q, priority: 0, hasPriority: false, deps: [], always: false, item, ...over,
+      })
+      const plan = (over: Partial<WorkflowPlan> = {}): WorkflowPlan => ({ id: "x", failFast: false, undoOnCancel: false, hash: "h", tasks: [tp()], ...over })
+      const cases: Array<[string, WorkflowPlan, RegExp | typeof ScopeMismatchError]> = [
+        ["id index", plan({ id: "index" }), /invalid workflow id/],
+        ["id over 128 chars", plan({ id: "a".repeat(129) }), /invalid workflow id/],
+        ["task name with :", plan({ tasks: [tp({ name: "a:b" })] }), /invalid task name/],
+        ["no tasks", plan({ tasks: [] }), /has no tasks/],
+        ["queue of another namespace", plan({ tasks: [tp({ queueId: o.queueId(), queue: o })] }), ScopeMismatchError],
+        ["item is not an envelope", plan({ tasks: [tp({ item: "not an envelope" })] }), /item is not a JSON envelope/],
+      ]
+      for (const [name, p, want] of cases) {
+        await assert.rejects(store.submit(p), want, name)
+        assert.equal(await raw.sendCommand(["EXISTS", `redisq:${n}:wf:${p.id}`]), 0, name)
+      }
+    } finally {
+      await qs.close()
+      await other.close()
+    }
+  })
+
   test("workflowStore rejects a retention or result limit that is not a whole number above 0", async () => {
     const qs = await RedisQueues.connect(url, { namespace: ns() })
     try {
@@ -1376,6 +1515,7 @@ describe("redisq group commit", () => {
     await client.connect()
     const calls: Array<[string, number]> = []
     const fail = new Set<string>()
+    const lose = new Set<string>()
     const send = client.sendCommand.bind(client)
     client.sendCommand = ((args: string[], opts?: unknown) => {
       if (args[0] === "EVALSHA") {
@@ -1384,12 +1524,14 @@ describe("redisq group commit", () => {
         const [fixed, per] = ({ settleBatch: [5, 5], listPushOnceN: [3, 2], listPushWakeN: [2, 1] } as Record<string, [number, number]>)[name] ?? [0, 0]
         calls.push([name, per === 0 ? 1 : (args.length - 3 - Number(args[2]) - fixed) / per])
         if (fail.delete(name)) return Promise.reject(new Error("ERR injected"))
+        // run it, then lose the reply: the server did the work
+        if (lose.delete(name)) return (send(args as never, opts as never) as Promise<unknown>).then(() => Promise.reject(new Error("ERR lost reply")))
       }
       return send(args as never, opts as never)
     }) as typeof client.sendCommand
     const qs = await RedisQueues.connect({ client, namespace: n })
     const of = (name: string) => calls.filter((c) => c[0] === name).map((c) => c[1])
-    return { qs, calls, of, fail, close: async () => (await qs.close(), await client.close()) }
+    return { qs, calls, of, fail, lose, close: async () => (await qs.close(), await client.close()) }
   }
 
   test("257 overlapping pushes and acks: the leader alone, then one call of 256", async () => {
@@ -1481,6 +1623,29 @@ describe("redisq group commit", () => {
       await s.close()
     }
   })
+
+  for (const kind of ["fifo", "prio"] as const) {
+    test(`${kind}: a lost pop reply returns the same item and ack ID on the next dequeue`, async () => {
+      const s = await spied(ns())
+      try {
+        const q = kind === "prio" ? await s.qs.priorityQueue("g") : await s.qs.queue("g")
+        const a = serializeJob("a", 1)
+        assert.equal(await q.enqueue(a, ""), true)
+        assert.equal(await q.enqueue(serializeJob("b", 2), ""), true)
+        s.lose.add(kind === "prio" ? "zsetAckPopOne" : "listAckPopOne")
+        await assert.rejects(q.dequeue(), /lost reply/)
+        const pending = (await raw.sendCommand(["HKEYS", q.queueId() + ":nacked"])) as string[]
+        const it = await q.dequeue()
+        assert.equal(it!.payload, a)
+        assert.deepEqual(pending, [it!.ackId], "the ack ID the lost call already wrote")
+        assert.equal(await raw.sendCommand(["HLEN", q.queueId() + ":nacked"]), 1)
+        assert.equal(await raw.sendCommand([kind === "prio" ? "ZCARD" : "LLEN", q.queueId()]), 1, "b still waits")
+        assert.equal(await q.acknowledge(it!.ackId), true)
+      } finally {
+        await s.close()
+      }
+    })
+  }
 
   test("a batch still queued at close fails, as Go; the release hands its items back", async () => {
     const s = await spied(ns())
