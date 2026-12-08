@@ -925,7 +925,18 @@ export class RedisQueue
       this.cancelHooks.clear()
       // outcome watchers dropped without a call (Go outcomes.close)
       const channels = [this.wakeChannel, this.control, ...this.outcomes.close()]
-      await this.host.unlisten(channels, this.onMessage).catch(() => {}) // subscriber already gone: nothing to drop
+      // Go Notification.Stop does not wait: a Redis outage must not hold close
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          this.host.unlisten(channels, this.onMessage).catch(() => {}), // subscriber already gone: nothing to drop
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, releaseTimeout)
+          }),
+        ])
+      } finally {
+        clearTimeout(timer)
+      }
       this.host.forget(this) // last: RedisQueues.close waits for this close
     }
   }
