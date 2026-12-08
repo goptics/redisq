@@ -1,6 +1,6 @@
 # redisq → TypeScript: design
 
-Date: 2026-12-07. Status: phases 1-4 built (local, unpushed). Source: redisq main @ `6fa4e41` (v1.6.0, spec `redis-storage.md` 1.10.0). Target: adapter for `@goptics/varmq` TS port (goptics/varmq#213, open).
+Date: 2026-12-07. Status: phases 1-4 built; draft PR goptics/redisq#46. Source: redisq main @ `6fa4e41` (v1.6.0, spec `redis-storage.md` 1.10.0). Target: adapter for `@goptics/varmq` TS port (goptics/varmq#213, open).
 
 Spec 1.10.1 (`t:<task>` bytes, D9.1; plan hash note): varmq branch `feat/spec-1.10.1`, commit `d4c60a02` (also section 3 envelope key rules), unmerged (local only, not on GitHub yet).
 
@@ -63,7 +63,7 @@ Prerequisite: `@goptics/varmq` on npm (404 today [research, R5]). Nothing ships 
 - node-redis: official Redis client; `defineScript` hashes SHA-1, runs EVALSHA, falls back to EVAL on NOSCRIPT [docs]. Runs Node and Bun from one code path [research, R3].
 - Not ioredis: best-effort maintenance, README sends new work to node-redis [research, R3].
 - Not `Bun.redis`: Bun only [research, R3].
-- Major version (v5 vs v6) open: R3 says v6 current with RESP3 default; context7 examples still say "v5 way". Pin at phase 1 after a spike.
+- node-redis 6.4 (`@redis/client`) pinned [code: `package.json`].
 - Default: adapter builds its client from a URL, like Go `redisq.New(url)` [code: `queues.go:50`].
 - Optional injected client `{ client }`. Adapter never closes an injected client.
 - Scripts: own ~15-line runner (local SHA-1, `EVALSHA`, on `NOSCRIPT` → `EVAL`). Not `defineScript`: it is a `createClient` option, so an injected client lacks it.
@@ -115,7 +115,7 @@ Go uses none: pops are non-blocking Lua; idle consumers woken by `PUBLISH` + 1 s
 
 - One ref'd 1 s interval per `RedisQueues` runs every queue's tick script. Deadlines from Redis `TIME` inside Lua: drift moves when the sweep runs, not correctness.
 - Every async callback: `void tick().catch(report)`. Errors → varmq error stream. No `process.on` handlers in the library.
-- Heartbeat on the user's loop. Docs: async handlers, CPU work in `worker_threads`, heartbeat timeout > worst stall. Expose event-loop delay (`perf_hooks.monitorEventLoopDelay`) as a stat.
+- Heartbeat on the user's loop. Docs: async handlers, CPU work in `worker_threads`, heartbeat timeout > worst stall. Event-loop lag is a warning, not a stat: the 1 s timer's own drift over half the shortest heartbeat timeout goes to `onError`, once per stall (D7 said `monitorEventLoopDelay`).
 - `ponytail:` heartbeat on main loop; upgrade = sweep + heartbeat in a `worker_thread` with own connection. Same call as sqliteq analysis §6.4.
 
 ### D8. Contract gaps
@@ -221,10 +221,10 @@ typescript/
     script.ts        runner: sha1, EVALSHA → NOSCRIPT → EVAL
     scripts.gen.ts   generated from Go (D3), never edited
     outcome.ts       done channels, watch/subscribe, catch-up
-    control.ts       pause + cancel on <base>:control (split by prefix; SUBSCRIBE, never PSUBSCRIBE)
     inspect.ts       queueStats, jobs
-    instances.ts     instance record write/read
+    group.ts         group commit (Go group.go)
     workflow.ts      store; t: bytes per D9.1
+    index.ts         package exports
   spec/              vendored redis-storage.md + version.json naming the storage spec version
   tests/
 ```
@@ -406,7 +406,7 @@ Built differently from §4 or Go; behaviour on the wire unchanged.
 - Package sizes [research, R3].
 - What catches the throw at `job.ts:451-453`; whether `wait()` hangs after it.
 - npm scope ownership.
-- GitHub Actions matrix expression in `services.image` (`typescript-ci.yml` uses it; not run in CI yet, branch unpushed).
+- GitHub Actions matrix expression in `services.image` (`typescript-ci.yml` uses it; branch pushed as draft PR #46).
 
 Verified since (local runs): node-redis 6.4 (`@redis/client`) on Node and Bun against Redis 7.4, Node against Redis 7.2; pub/sub resubscribe after `CLIENT KILL TYPE pubsub` on Node and Bun.
 
