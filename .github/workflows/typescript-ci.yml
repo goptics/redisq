@@ -1,0 +1,108 @@
+name: TypeScript CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "typescript/**"
+      - "internal/tsinterop/**"
+      - "*.go"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/typescript-ci.yml"
+      - ".github/workflows/typescript-release.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "typescript/**"
+      - "internal/tsinterop/**"
+      - "*.go"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/typescript-ci.yml"
+      - ".github/workflows/typescript-release.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        redis: ["7.2", "latest"] # floor (design D4) and newest
+
+    services:
+      redis:
+        image: redis:${{ matrix.redis }}
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+
+    env:
+      REDIS_URL: redis://localhost:6379
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # @goptics/varmq is not on npm yet: build it from source at a pinned
+      # commit (the same as typescript-release.yml).
+      - name: Checkout varmq
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: goptics/varmq
+          ref: d220c9e9e649fc00584509fc9ff7d4e4f87c6fab
+          path: .varmq
+          fetch-depth: 0 # spec drift test reads the commit spec/version.json pins
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # scripts.gen.ts must match the Go scripts (TestDumpScripts diff guard)
+      - name: Scripts in sync with Go
+        run: go test -run TestDumpScripts -count=1 .
+
+      - name: Build varmq TypeScript
+        working-directory: .varmq/typescript
+        run: |
+          bun install --frozen-lockfile
+          npm run build
+
+      - name: Install dependencies
+        working-directory: typescript
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        working-directory: typescript
+        run: npm run typecheck
+
+      - name: Run Node.js tests
+        working-directory: typescript
+        run: npm run test:node
+
+      - name: Run Bun tests
+        working-directory: typescript
+        run: npm run test:bun

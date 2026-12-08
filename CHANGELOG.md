@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `@goptics/redisq` in `typescript/`: the TypeScript port for VarMQ's TypeScript core, Node 22+ and Bun, Redis 7.2+. Same keys, scripts (generated from Go by `TestDumpScripts`), ack IDs and workflow bytes, so Go and TypeScript processes share queues and workflows. Ships VarMQ `spec/redis-storage.md` 1.10.1. Warns through `onError` when the event loop stalls past half the heartbeat timeout. Not on npm yet: waits for `@goptics/varmq`
+- `make release-ts` and the `typescript/v*` tag workflow (`npm publish --provenance`)
+
 ## [1.6.0] - 2026-12-02
 
 Requires `github.com/goptics/varmq/contract` v0.9.0 and VarMQ ≥ v1.11.0 (#33, #34). Follows VarMQ's `spec/redis-storage.md` 1.10.0

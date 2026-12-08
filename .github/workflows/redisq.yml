@@ -7,12 +7,14 @@ on:
       - "**.md"
       - "docs/**"
       - "LICENSE"
+      - "typescript/**"
   pull_request:
     branches: [main]
     paths-ignore:
       - "**.md"
       - "docs/**"
       - "LICENSE"
+      - "typescript/**"
 
 jobs:
   test:
